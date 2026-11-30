@@ -1,0 +1,21 @@
+{
+  "name": "GDG Campus Meetup",
+  "people": 80,
+  "budget_inr": 40000,
+  "date": "2026-12-20",
+  "budget_shares": {
+    "catering": 0.55,
+    "decor_goodies": 0.30,
+    "reserve": 0.15
+  },
+  "sponsorship_target_inr": 15000,
+  "constraints": {
+    "vegetarian_required": true,
+    "venue": "college seminar hall"
+  },
+  "standing_rulings": {
+    "max_renegotiations_per_thread": 1,
+    "max_advance_pct": 30,
+    "never_exceed_track_budget": true
+  }
+}
