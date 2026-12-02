@@ -13,6 +13,7 @@ load_dotenv()  # copies the values in .env into os.environ
 MODELS = {
     "persona": os.getenv("PERSONA_MODEL", "openai/gpt-oss-20b"),
     "classifier": os.getenv("CLASSIFIER_MODEL", "openai/gpt-oss-120b"),
+    "extractor": os.getenv("EXTRACTOR_MODEL", "openai/gpt-oss-120b"),
 }
 CACHE_PATH = Path("logs/llm_cache.json")
 MAX_RETRIES = 4
@@ -45,29 +46,23 @@ def _write_cache(cache: dict) -> None:
     CACHE_PATH.write_text(json.dumps(cache, indent=2), encoding="utf-8")
 
 
-def chat(role, system, user, *, json_mode=False, schema=None, temperature=0.0, seed=0, client=None) -> str:
-    """Send one prompt and return the reply text. Same inputs plus same seed = cached reply.
+def _messages(system: str, user: str) -> list[dict]:
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
-    seed only namespaces the cache; it is not sent to the model. Pass a different
-    seed to force a fresh call, as the classifier does on a retry.
-    schema is a JSON Schema dict; it asks Groq for structured output.
-    """
-    request = {
-        "model": MODELS[role],
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-        "temperature": temperature,
-    }
-    if schema is not None:
-        request["response_format"] = {
-            "type": "json_schema",
-            "json_schema": {"name": "response", "schema": schema},
-        }
-    elif json_mode:
-        request["response_format"] = {"type": "json_object"}
 
+def _content(response) -> str:
+    return response.choices[0].message.content
+
+
+def _tool_arguments(response) -> str:
+    calls = response.choices[0].message.tool_calls
+    if not calls:
+        raise ValueError("the model did not call the tool")
+    return calls[0].function.arguments
+
+
+def _complete(request: dict, seed, client, pick) -> str:
+    """Send a request with cache and retry. pick(response) pulls the text out of the reply."""
     key = _cache_key(request, seed)
     cache = _read_cache()
     if key in cache:
@@ -83,7 +78,41 @@ def chat(role, system, user, *, json_mode=False, schema=None, temperature=0.0, s
                 raise
             time.sleep(2 ** attempt)  # wait 1s, 2s, 4s between tries
 
-    text = response.choices[0].message.content
+    text = pick(response)
     cache[key] = text
     _write_cache(cache)
     return text
+
+
+def chat(role, system, user, *, json_mode=False, schema=None, temperature=0.0, seed=0, client=None) -> str:
+    """Send one prompt and return the reply text. Same inputs plus same seed = cached reply.
+
+    seed only namespaces the cache; it is not sent to the model. Pass a different
+    seed to force a fresh call, as the classifier does on a retry.
+    schema is a JSON Schema dict; it asks Groq for structured output.
+    """
+    request = {
+        "model": MODELS[role],
+        "messages": _messages(system, user),
+        "temperature": temperature,
+    }
+    if schema is not None:
+        request["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "response", "schema": schema},
+        }
+    elif json_mode:
+        request["response_format"] = {"type": "json_object"}
+    return _complete(request, seed, client, _content)
+
+
+def call_tool(role, system, user, tool, *, temperature=0.0, seed=0, client=None) -> str:
+    """Force the model to call one tool and return the arguments it chose, as a JSON string."""
+    request = {
+        "model": MODELS[role],
+        "messages": _messages(system, user),
+        "temperature": temperature,
+        "tools": [tool],
+        "tool_choice": {"type": "function", "function": {"name": tool["function"]["name"]}},
+    }
+    return _complete(request, seed, client, _tool_arguments)

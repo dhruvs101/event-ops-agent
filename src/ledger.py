@@ -1,0 +1,120 @@
+"""The shared budget ledger. Whole rupees, plain arithmetic, stored in SQLite. No LLM math."""
+import csv
+import sqlite3
+from pathlib import Path
+
+from src.event_spec import track_budget
+
+# How each kind of entry moves the confirmed balance. Tentative money never counts.
+SIGNS = {"funds": 1, "sponsorship_confirmed": 1, "sponsorship_tentative": 0, "commitment": -1}
+
+
+class LedgerError(Exception):
+    pass
+
+
+class Ledger:
+    def __init__(self, path: str):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(path, timeout=10)
+        self.conn.row_factory = sqlite3.Row
+        with self.conn:
+            self.conn.execute(
+                """CREATE TABLE IF NOT EXISTS ledger_entries (
+                       id INTEGER PRIMARY KEY AUTOINCREMENT,
+                       kind TEXT NOT NULL,
+                       track TEXT NOT NULL DEFAULT '',
+                       amount INTEGER NOT NULL CHECK (amount >= 0),
+                       ref TEXT NOT NULL UNIQUE,
+                       note TEXT NOT NULL DEFAULT ''
+                   )"""
+            )
+
+    def close(self) -> None:
+        self.conn.close()
+
+    # ---- reading ----
+
+    def entries(self) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT id, kind, track, amount, ref, note FROM ledger_entries ORDER BY id"
+        )
+        return [dict(row) for row in rows]
+
+    def balance(self) -> int:
+        """Confirmed money only: funds and confirmed sponsorship, minus commitments."""
+        return sum(SIGNS[e["kind"]] * e["amount"] for e in self.entries())
+
+    def tentative(self) -> int:
+        return sum(e["amount"] for e in self.entries() if e["kind"] == "sponsorship_tentative")
+
+    def committed(self, track: str | None = None) -> int:
+        return sum(
+            e["amount"]
+            for e in self.entries()
+            if e["kind"] == "commitment" and (track is None or e["track"] == track)
+        )
+
+    def committed_vendors(self, track: str) -> list[str]:
+        return [e["note"] for e in self.entries() if e["kind"] == "commitment" and e["track"] == track]
+
+    def remaining_in_track(self, event: dict, track: str) -> int:
+        return track_budget(event, track) - self.committed(track)
+
+    # ---- writing ----
+
+    def _find(self, ref: str):
+        return self.conn.execute(
+            "SELECT kind, track, amount FROM ledger_entries WHERE ref = ?", (ref,)
+        ).fetchone()
+
+    def add(self, kind: str, amount: int, *, ref: str, track: str = "", note: str = "") -> bool:
+        """Record an entry. Returns False if the same entry was already recorded (safe to replay)."""
+        if kind not in SIGNS:
+            raise LedgerError(f"unknown kind {kind!r}")
+        if not isinstance(amount, int) or isinstance(amount, bool) or amount < 0:
+            raise LedgerError("amount must be a whole number of rupees, zero or more")
+        existing = self._find(ref)
+        if existing:
+            if (existing["kind"], existing["amount"], existing["track"]) == (kind, amount, track):
+                return False
+            raise LedgerError(f"{ref} was already recorded with different details")
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO ledger_entries (kind, track, amount, ref, note) VALUES (?, ?, ?, ?, ?)",
+                (kind, track, amount, ref, note),
+            )
+        return True
+
+    def ensure_funds(self, event: dict) -> bool:
+        """The event budget is the starting money. Recorded once, however often this runs."""
+        return self.add("funds", event["budget_inr"], ref=f"funds:{event['name']}", note="event budget")
+
+    def commit(self, event: dict, track: str, vendor_id: str, amount: int, *, over_track_ok=False) -> bool:
+        """Commit money to a vendor. Replaying the same commitment is a no-op."""
+        ref = f"commit:{track}:{vendor_id}"
+        if self._find(ref):  # replay (or a conflicting amount, which add() refuses)
+            return self.add("commitment", amount, ref=ref, track=track, note=vendor_id)
+        if amount > self.balance():
+            raise LedgerError(f"not enough confirmed money: Rs {amount} needed, Rs {self.balance()} left")
+        if not over_track_ok and amount > self.remaining_in_track(event, track):
+            raise LedgerError(
+                f"over the {track} budget: Rs {amount} needed, "
+                f"Rs {self.remaining_in_track(event, track)} left in the track"
+            )
+        return self.add("commitment", amount, ref=ref, track=track, note=vendor_id)
+
+    def export_csv(self, path: str) -> int:
+        """Write every entry with a running balance. Returns the final balance."""
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        running = 0
+        with open(path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["id", "kind", "track", "amount", "ref", "note", "balance_after"])
+            for entry in self.entries():
+                running += SIGNS[entry["kind"]] * entry["amount"]
+                writer.writerow(
+                    [entry["id"], entry["kind"], entry["track"], entry["amount"],
+                     entry["ref"], entry["note"], running]
+                )
+        return running

@@ -19,12 +19,10 @@ class ThreadState(TypedDict):
     log: list[str]           # decision log, one entry per step
 
 
-def new_thread(
-    vendor_id: str, reply_text: str = "", last_quote: int | None = None
-) -> ThreadState:
+def new_thread(vendor_id: str, last_quote: int | None = None) -> ThreadState:
     return {
         "vendor_id": vendor_id,
-        "reply_text": reply_text,
+        "reply_text": "",
         "last_quote": last_quote,
         "round_no": 0,
         "followup_count": 0,
