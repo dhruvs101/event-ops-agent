@@ -46,7 +46,17 @@ class Ledger:
         return sum(SIGNS[e["kind"]] * e["amount"] for e in self.entries())
 
     def tentative(self) -> int:
+        """Money promised but not confirmed. It is tracked, and it is never spendable."""
         return sum(e["amount"] for e in self.entries() if e["kind"] == "sponsorship_tentative")
+
+    def sponsorship_income(self) -> int:
+        """Confirmed sponsorship only. Tentative promises are deliberately excluded."""
+        return sum(e["amount"] for e in self.entries() if e["kind"] == "sponsorship_confirmed")
+
+    def sponsorship_for(self, event: dict, cafe_id: str) -> int:
+        """The confirmed amount from one cafe, or 0. Safe to call on every replay."""
+        row = self._find(f"sponsor:{event['name']}:{cafe_id}")
+        return row["amount"] if row and row["kind"] == "sponsorship_confirmed" else 0
 
     def committed(self, track: str | None = None) -> int:
         return sum(
@@ -103,6 +113,33 @@ class Ledger:
                 f"Rs {self.remaining_in_track(event, track)} left in the track"
             )
         return self.add("commitment", amount, ref=ref, track=track, note=vendor_id)
+
+    def confirm_sponsorship(self, event: dict, cafe_id: str, amount: int) -> bool:
+        """Record confirmed sponsorship income. Replaying the same confirmation is a no-op.
+
+        This is income, so it uses its own kind and its own reference. It raises the
+        confirmed balance, but it never touches a spend track's budget: sponsorship does
+        not silently widen what catering may spend.
+        """
+        return self.add(
+            "sponsorship_confirmed",
+            amount,
+            ref=f"sponsor:{event['name']}:{cafe_id}",
+            track="sponsorship",
+            note=cafe_id,
+        )
+
+    def promise_sponsorship(
+        self, event: dict, cafe_id: str, amount: int, *, round_no: int = 1
+    ) -> bool:
+        """Record a tentative promise. Its sign is 0, so it cannot be spent."""
+        return self.add(
+            "sponsorship_tentative",
+            amount,
+            ref=f"sponsor-tentative:{event['name']}:{cafe_id}:{round_no}",
+            track="sponsorship",
+            note=cafe_id,
+        )
 
     def export_csv(self, path: str) -> int:
         """Write every entry with a running balance. Returns the final balance."""

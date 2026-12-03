@@ -3,10 +3,15 @@ import json
 
 import pytest
 
+from src.agreements import build_agreement, render_agreement
 from src.cafes import load_cafes, validate_cafes
+from src.classifier import classify_reply
 from src.discovery import explain, rank_cafes, score_cafe
 from src.event_spec import load_event
+from src.ledger import Ledger, LedgerError
 from src.pitch import draft_pitch, template
+from src.sponsor_state import new_sponsor
+from src.sponsorship import build_sponsor_graph
 
 EVENT = load_event("spec/event.json")  # 80 people, target 15,000, area north
 
@@ -165,3 +170,206 @@ def test_the_template_names_the_cafe_the_audience_and_a_benefit():
     assert "Campus Brew" in body
     assert str(EVENT["people"]) in body
     assert "logo" in body or "stall" in body or "social media" in body
+
+# ================================================================ F10: sponsorship
+
+CAFE = {"cafe_id": "cafe_01", "name": "Campus Brew", "area": "north"}
+
+
+def labels(*names):
+    return [json.dumps({"label": name, "reason": "test"}) for name in names]
+
+
+def fixed_pitch(event, cafe_record):
+    return {"subject": "Sponsor us", "body": f"Hello {cafe_record['name']}, 80 students."}
+
+
+class FakeCafe:
+    """One queued reply per contact, in order. Records what the agent sent."""
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.sent = []
+
+    def send(self, cafe_id, kind, body):
+        self.sent.append((kind, body))
+
+    def reply(self, cafe_id, conversation):
+        return self.replies.pop(0) if self.replies else ""
+
+
+def open_sponsor(tmp_path, make_client, service, *label_names, **kwargs):
+    ledger = Ledger(str(tmp_path / "t.db"))
+    ledger.ensure_funds(EVENT)
+    graph = build_sponsor_graph(
+        EVENT,
+        CAFE,
+        ledger=ledger,
+        cafe_service=service,
+        client=make_client(*labels(*label_names)),
+        out_dir=str(tmp_path),
+        pitcher=fixed_pitch,
+        **kwargs,
+    )
+    return graph, ledger
+
+
+def test_a_confirmed_sponsor_adds_income_and_writes_an_agreement(tmp_path, make_client):
+    service = FakeCafe("We can sponsor Rs 15000.")
+    graph, ledger = open_sponsor(tmp_path, make_client, service, "interested")
+
+    state = graph.invoke(new_sponsor("cafe_01", 15000, "logo on posters"))
+
+    assert state["status"] == "confirmed"
+    assert state["committed_inr"] == 15000
+    assert ledger.sponsorship_income() == 15000
+    assert ledger.balance() == EVENT["budget_inr"] + 15000
+    agreement = tmp_path / "agreements" / "SP-GDG-CAMPUS-MEETUP-CAFE-01.md"
+    assert agreement.exists()
+    assert "Rs 15000" in agreement.read_text(encoding="utf-8")
+    ledger.close()
+
+
+def test_a_tentative_promise_never_changes_the_balance(tmp_path):
+    ledger = Ledger(str(tmp_path / "t.db"))
+    ledger.ensure_funds(EVENT)
+
+    ledger.promise_sponsorship(EVENT, "cafe_02", 5000)
+
+    assert ledger.tentative() == 5000
+    assert ledger.sponsorship_income() == 0
+    assert ledger.balance() == EVENT["budget_inr"]
+    ledger.close()
+
+
+def test_a_low_offer_is_countered_once_then_confirmed(tmp_path, make_client):
+    service = FakeCafe("We can sponsor Rs 5000.", "We can sponsor Rs 9000.")
+    graph, ledger = open_sponsor(tmp_path, make_client, service, "interested", "interested")
+
+    state = graph.invoke(new_sponsor("cafe_01", 15000, "logo on posters"))
+
+    assert state["renegotiations"] == 1
+    assert state["offer_inr"] == 9000
+    assert state["status"] == "confirmed"
+    assert ledger.sponsorship_income() == 9000
+    assert ("counter", "Thank you for the offer. To make the event work we need Rs 15000. "
+                       "Could you consider that amount?") in service.sent
+    ledger.close()
+
+
+def test_a_low_offer_with_no_counter_left_needs_approval_and_stays_tentative(tmp_path, make_client):
+    service = FakeCafe("We can sponsor Rs 5000.")
+    graph, ledger = open_sponsor(
+        tmp_path, make_client, service, "interested", max_counters=0
+    )
+
+    state = graph.invoke(new_sponsor("cafe_01", 15000, "logo on posters"))
+
+    assert state["status"] == "needs_approval"
+    assert state["flags"] == ["below_minimum"]
+    assert ledger.tentative() == 5000
+    assert ledger.balance() == EVENT["budget_inr"]
+    ledger.close()
+
+
+def test_a_declined_cafe_is_dropped(tmp_path, make_client):
+    service = FakeCafe("We cannot sponsor this time.")
+    graph, ledger = open_sponsor(tmp_path, make_client, service, "declined")
+
+    state = graph.invoke(new_sponsor("cafe_01", 15000, "logo on posters"))
+
+    assert state["status"] == "declined"
+    assert ledger.sponsorship_income() == 0
+    ledger.close()
+
+
+def test_a_silent_cafe_is_chased_twice_then_dropped(tmp_path, make_client):
+    service = FakeCafe("", "", "")
+    graph, ledger = open_sponsor(
+        tmp_path, make_client, service, "no_response", "no_response", "no_response"
+    )
+
+    state = graph.invoke(new_sponsor("cafe_01", 15000, "logo on posters"))
+
+    assert state["chase_count"] == 2
+    assert state["status"] == "dropped"
+    assert [kind for kind, _ in service.sent] == ["pitch", "chase", "chase"]
+    ledger.close()
+
+
+def test_wants_details_sends_the_package_then_confirms(tmp_path, make_client):
+    service = FakeCafe("Please send the details.", "We can sponsor Rs 12000.")
+    graph, ledger = open_sponsor(tmp_path, make_client, service, "wants_details", "interested")
+
+    state = graph.invoke(new_sponsor("cafe_01", 15000, "logo on posters"))
+
+    assert state["details_sent"] == 1
+    assert state["status"] == "confirmed"
+    assert state["committed_inr"] == 12000
+    assert service.sent[1][0] == "details"
+    ledger.close()
+
+
+def test_a_cafe_that_never_stops_asking_for_details_is_tentative(tmp_path, make_client):
+    service = FakeCafe("Please send the details.", "Please send more details.")
+    graph, ledger = open_sponsor(tmp_path, make_client, service, "wants_details", "wants_details")
+
+    state = graph.invoke(new_sponsor("cafe_01", 15000, "logo on posters"))
+
+    assert state["status"] == "tentative"
+    assert ledger.sponsorship_income() == 0
+    ledger.close()
+
+
+def test_confirming_the_same_sponsor_twice_is_idempotent(tmp_path):
+    ledger = Ledger(str(tmp_path / "t.db"))
+    ledger.ensure_funds(EVENT)
+
+    assert ledger.confirm_sponsorship(EVENT, "cafe_01", 15000) is True
+    assert ledger.confirm_sponsorship(EVENT, "cafe_01", 15000) is False
+    assert ledger.sponsorship_income() == 15000
+
+    with pytest.raises(LedgerError, match="different details"):
+        ledger.confirm_sponsorship(EVENT, "cafe_01", 16000)
+    ledger.close()
+
+
+def test_the_agreement_renders_the_cafe_amount_and_package():
+    agreement = build_agreement(EVENT, CAFE, 15000, "logo on posters")
+    text = render_agreement(agreement)
+
+    assert "Campus Brew" in text
+    assert "Rs 15000" in text
+    assert "logo on posters" in text
+    assert "SIMULATED" in text
+
+
+def test_the_sponsorship_label_set_is_used(make_client):
+    client = make_client(json.dumps({"label": "interested", "reason": "offers money"}))
+
+    result = classify_reply("We can sponsor Rs 15000.", label_set="sponsorship", client=client)
+
+    assert result.label == "interested"
+    assert "sponsorship" in client.calls[0]["messages"][0]["content"].lower()
+
+
+def test_a_label_outside_the_sponsorship_set_is_retried(make_client):
+    client = make_client(
+        json.dumps({"label": "quote_received", "reason": "wrong set"}),
+        json.dumps({"label": "interested", "reason": "offers money"}),
+    )
+
+    result = classify_reply("We can sponsor Rs 15000.", label_set="sponsorship", client=client)
+
+    assert result.label == "interested"
+    assert len(client.calls) == 2
+    assert "interested" in client.calls[1]["messages"][1]["content"]
+
+
+def test_catering_remains_the_default_label_set(make_client):
+    client = make_client(json.dumps({"label": "quote_received", "reason": "price"}))
+
+    result = classify_reply("Rs 260 per head", client=client)
+
+    assert result.label == "quote_received"
+    assert "vendor" in client.calls[0]["messages"][0]["content"].lower()

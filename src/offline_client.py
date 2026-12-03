@@ -17,15 +17,35 @@ def tool_arguments_from_prompt(request: dict) -> str:
     return json.dumps(arguments)
 
 
+def _sponsorship_label(reply: str) -> str:
+    text = reply.lower()
+    if "not able" in text or "cannot" in text or "not sponsor" in text:
+        return "declined"
+    if "details" in text or "package" in text or "more information" in text:
+        return "wants_details"
+    if re.search(r"Rs\s*\d", reply):
+        return "interested"
+    return "no_response"
+
+
 def offline_client():
     def create(**request):
         if "tools" in request:
             call = SimpleNamespace(function=SimpleNamespace(arguments=tool_arguments_from_prompt(request)))
             message = SimpleNamespace(content=None, tool_calls=[call])
         else:
+            system = request["messages"][0]["content"].lower()
             reply = request["messages"][1]["content"]
-            label = "quote_received" if "per head" in reply else "detail_missing"
-            content = json.dumps({"label": label, "reason": "offline keyword rule"})
+            if "write a short sponsorship pitch" in system:
+                # The prompt already contains the cafe, the audience and the package.
+                content = json.dumps({"subject": "Sponsorship pitch", "body": reply})
+            elif "sponsorship" in system:
+                content = json.dumps(
+                    {"label": _sponsorship_label(reply), "reason": "offline keyword rule"}
+                )
+            else:
+                label = "quote_received" if "per head" in reply else "detail_missing"
+                content = json.dumps({"label": label, "reason": "offline keyword rule"})
             message = SimpleNamespace(content=content, tool_calls=None)
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
