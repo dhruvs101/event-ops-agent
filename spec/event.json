@@ -9,6 +9,10 @@
     "reserve": 0.15
   },
   "sponsorship_target_inr": 15000,
+  "sponsorship_min_inr": 7500,
+  "sponsorship_package": "logo on every poster, a stall at the venue, and two social media mentions",
+  "audience_interests": ["students", "technology", "career"],
+  "area": "north",
   "constraints": {
     "vegetarian_required": true,
     "venue": "college seminar hall"

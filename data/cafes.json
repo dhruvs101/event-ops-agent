@@ -1,0 +1,146 @@
+[
+  {
+    "cafe_id": "cafe_01",
+    "name": "Campus Brew",
+    "area": "north",
+    "footfall": 1200,
+    "interests": ["students", "coffee", "technology"],
+    "past_sponsor": true,
+    "budget_range": [10000, 20000]
+  },
+  {
+    "cafe_id": "cafe_02",
+    "name": "The Study Hall",
+    "area": "north",
+    "footfall": 900,
+    "interests": ["students", "career", "coffee"],
+    "past_sponsor": false,
+    "budget_range": [5000, 12000]
+  },
+  {
+    "cafe_id": "cafe_03",
+    "name": "Byte & Bean",
+    "area": "central",
+    "footfall": 1500,
+    "interests": ["technology", "coffee", "students"],
+    "past_sponsor": true,
+    "budget_range": [12000, 25000]
+  },
+  {
+    "cafe_id": "cafe_04",
+    "name": "Green Leaf Cafe",
+    "area": "south",
+    "footfall": 700,
+    "interests": ["sustainability", "food", "students"],
+    "past_sponsor": false,
+    "budget_range": [4000, 9000]
+  },
+  {
+    "cafe_id": "cafe_05",
+    "name": "Roast & Rally",
+    "area": "north",
+    "footfall": 1100,
+    "interests": ["sports", "students", "coffee"],
+    "past_sponsor": false,
+    "budget_range": [8000, 16000]
+  },
+  {
+    "cafe_id": "cafe_06",
+    "name": "The Print Room",
+    "area": "east",
+    "footfall": 600,
+    "interests": ["art", "design", "students"],
+    "past_sponsor": false,
+    "budget_range": [3000, 7000]
+  },
+  {
+    "cafe_id": "cafe_07",
+    "name": "Night Owl Coffee",
+    "area": "west",
+    "footfall": 1300,
+    "interests": ["students", "late-night", "coffee"],
+    "past_sponsor": true,
+    "budget_range": [9000, 18000]
+  },
+  {
+    "cafe_id": "cafe_08",
+    "name": "Pixel Cafe",
+    "area": "central",
+    "footfall": 1000,
+    "interests": ["technology", "gaming", "students"],
+    "past_sponsor": false,
+    "budget_range": [7000, 15000]
+  },
+  {
+    "cafe_id": "cafe_09",
+    "name": "Bookmark",
+    "area": "north",
+    "footfall": 500,
+    "interests": ["books", "students", "career"],
+    "past_sponsor": false,
+    "budget_range": [2000, 6000]
+  },
+  {
+    "cafe_id": "cafe_10",
+    "name": "Terrace 21",
+    "area": "north",
+    "footfall": 800,
+    "interests": ["food", "music", "students"],
+    "past_sponsor": true,
+    "budget_range": [10000, 22000]
+  },
+  {
+    "cafe_id": "cafe_11",
+    "name": "The Daily Grind",
+    "area": "south",
+    "footfall": 1400,
+    "interests": ["coffee", "career", "students"],
+    "past_sponsor": false,
+    "budget_range": [11000, 21000]
+  },
+  {
+    "cafe_id": "cafe_12",
+    "name": "Loop Cafe",
+    "area": "east",
+    "footfall": 950,
+    "interests": ["technology", "startups", "career"],
+    "past_sponsor": true,
+    "budget_range": [13000, 26000]
+  },
+  {
+    "cafe_id": "cafe_13",
+    "name": "Mocha Junction",
+    "area": "west",
+    "footfall": 750,
+    "interests": ["coffee", "food", "students"],
+    "past_sponsor": false,
+    "budget_range": [6000, 14000]
+  },
+  {
+    "cafe_id": "cafe_14",
+    "name": "Campus Corner",
+    "area": "north",
+    "footfall": 1600,
+    "interests": ["students", "career", "coffee", "technology"],
+    "past_sponsor": true,
+    "budget_range": [15000, 30000]
+  },
+  {
+    "cafe_id": "cafe_15",
+    "name": "The Green Cup",
+    "area": "central",
+    "footfall": 650,
+    "interests": ["sustainability", "coffee", "students"],
+    "past_sponsor": false,
+    "budget_range": [5000, 11000]
+  },
+  {
+    "cafe_id": "cafe_16",
+    "name": "Arcade Beans",
+    "area": "east",
+    "footfall": 1250,
+    "interests": ["gaming", "technology", "students"],
+    "past_sponsor": false,
+    "budget_range": [9000, 19000]
+  }
+]
