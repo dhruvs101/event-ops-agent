@@ -13,9 +13,13 @@ class ThreadState(TypedDict):
     reason: str              # the classifier's one-line reason
     action: str              # the last branch the thread was routed to
     quote: dict | None       # the extracted quote, once there is one
+    quotes: list[dict]       # every quote this vendor has given, oldest first
     flags: list[str]         # rules the quote breaks, e.g. over_budget
     status: str              # open, waiting, quoted, needs_review, needs_approval,
                              # approved_exception, needs_negotiation or dropped
+    renegotiations: int      # counter offers sent so far
+    counter: dict | None     # the last counter offer we sent
+    negotiation_reason: str  # why the negotiator handed the thread to the operator
     last_message_id: int     # mailbox cursor: the last message this thread has read
     conversation: list[dict] # the messages exchanged, for a vendor that plays a role
     log: list[str]           # decision log, one entry per step
@@ -33,8 +37,12 @@ def new_thread(vendor_id: str, last_quote: int | None = None) -> ThreadState:
         "reason": "",
         "action": "",
         "quote": None,
+        "quotes": [],
         "flags": [],
         "status": "open",
+        "renegotiations": 0,
+        "counter": None,
+        "negotiation_reason": "",
         "last_message_id": 0,
         "conversation": [],
         "log": [],

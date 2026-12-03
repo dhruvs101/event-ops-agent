@@ -226,14 +226,19 @@ in the workflow.
 
 ```python
 # src/draft.py
-def draft_outreach(event: dict, profile: VendorProfile) -> dict:
-    """{"subject": str, "body": str}"""
+def draft_outreach(event: dict, profile: VendorProfile, *,
+                   max_advance_pct: int | None = None, client=None, seed=0) -> dict:
+    """{"subject": str, "body": str, "source": "llm" | "template"}"""
 ```
 
-- One call per thread, cached by `(event name, vendor_id, seed)`.
+- One call per thread, cached by `(event name, vendor_id, seed)`; the retry uses a
+  different seed so it cannot be answered from the first call's cache.
 - Code-side check: the body must contain the event date and the headcount. If not, one retry
   with the missing fact named, then fall back to the template.
-- `max_advance_pct` from `standing_rulings` is stated as a request, not enforced here.
+- `max_advance_pct` from `standing_rulings` (or the operator's ruling) is stated as a
+  request, not enforced here. The negotiator enforces it later.
+- Injected into `build_graph(drafter=...)`; the `outreach` node uses the drafted body and
+  records the subject in the conversation. Without a drafter, the old template is used.
 
 **Done when:** with a fake client returning a body missing the date, the function retries once
 and then returns the template; with a good body, it returns it unchanged.
@@ -251,14 +256,16 @@ feature that earns the word *agentic*.
 
 ```python
 # src/negotiator.py — tools, all code-side:
-budget_headroom(track) -> int          # rules.py + ledger.py
+budget_headroom(track) -> dict          # rules.py + ledger.py
 quote_history(vendor_id) -> list[dict]
 propose_counter(price_per_head, advance_pct) -> dict
 accept_quote() -> dict
 escalate(reason) -> dict
 
 # node: negotiate -> (tool call | finish)
-# loop bound: MAX_TOOL_STEPS = 4, then escalate("no_decision")
+# loop bound: MAX_TOOL_STEPS = 4 tool executions, then escalate("no_decision")
+# entry: an over-budget quote from handle_quote, or a price_moved label
+# injection: build_graph(negotiator=...), so the synchronous graph is unchanged
 ```
 
 Hard guardrails, in code, checked after every `propose_counter`:
@@ -267,12 +274,18 @@ Hard guardrails, in code, checked after every `propose_counter`:
 - advance must be `<= standing_rulings["max_advance_pct"]`, unless an operator ruling raised it
 - at most `max_renegotiations_per_thread` counters (currently 1)
 - a counter never exceeds the vendor's last stated price
+- a counter never offers more advance than the vendor asked for
+
+The model can inspect `budget_headroom` and `quote_history` first, but a terminal tool ends
+the round. `propose_counter` returns an error, not a counter, when the thread has no counter
+left; the model must then accept or escalate. If it keeps calling tools, the step budget
+escalates with `"no_decision"`.
 
 **Done when:** given a quote 20% over cap, the agent proposes a counter at exactly the cap,
 does not propose a second counter when the vendor holds, and escalates; given a quote within
-cap, it accepts without any tool call.
+cap, it accepts without proposing a counter.
 
-**LangGraph:** `ToolNode`, conditional edge back to the model node, step budget.
+**LangGraph:** `ToolNode`, conditional edge back to the model node, step budget, `add_messages`.
 
 ---
 
@@ -284,14 +297,22 @@ cap, it accepts without any tool call.
 
 ```python
 # src/rulings.py
-def record(store, event_name: str, ruling: dict) -> None
-def apply(store, event_name: str, flags: list[str]) -> list[str]   # flags it clears
+def load(store, event_name: str) -> dict
+def record(store, event_name: str, ruling: dict) -> dict
+def apply(store, event_name: str, flags: list[str], *,
+          quote=None, event=None, track=None) -> list[str]   # flags it clears
+def effective_rulings(event: dict, stored: dict | None = None) -> dict
 ```
 
-- Backed by `langgraph.store.sqlite.SqliteStore` (the `Store` API, not the checkpointer).
+- Backed by `langgraph.store.sqlite.SqliteStore` (the `Store` API, not the checkpointer),
+  opened by `persistence.open_store(path)` in the same file as the checkpoints.
 - Key: `("rulings", event_name)`. Value: `{"max_advance_pct": 40, "over_budget_tolerance_inr": 500}`.
-- `rules.quote_flags` consults rulings before raising a flag.
-- Rulings are shown in the decision log and in the ledger export.
+- `rules.quote_flags(quote, event, track, rulings)` consults the merged limits before raising
+  a flag. A ruling only loosens: recording 30 after 40 keeps 40.
+- With `quote`/`event`/`track`, `apply` re-runs the rules and returns only the flags that are
+  genuinely cleared; without them it clears by class, which is for display only.
+- `build_graph(rulings=..., on_ruling=...)` injects the stored rulings and records a new one
+  when the operator accepts an exception. The log names the ruling that cleared a flag.
 
 **Done when:** a 40% advance is flagged in run 1, approved, then not flagged in run 2 of the
 same event; a different event name is unaffected.

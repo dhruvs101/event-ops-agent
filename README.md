@@ -15,10 +15,15 @@ Work in progress.
 
 # the waiting workflow: send, park, tick the clock, resume
 .venv\Scripts\python.exe -m scripts.waiting_demo --offline --fresh
+
+# drafting, negotiation and a ruling that survives a new run
+.venv\Scripts\python.exe -m scripts.negotiation_demo --offline --fresh
 ```
 
 ## Status
 
-Parts 1-6 and Part 8 are built and tested. Part 8 adds a simulated clock, a cursor-based
+Parts 1-6, 8 and 9 are built and tested. Part 8 adds a simulated clock, a cursor-based
 mailbox, vendors that play a role, `Send` fan-out, and waiting threads resumed by `tick()`.
-Parts 9-11 (negotiator, sponsorship track, evaluation/UI) are pending.
+Part 9 adds a drafted first message, a bounded tool-calling negotiator, and operator rulings
+stored in the `Store` so a later run does not re-flag what a human already allowed.
+Parts 10-11 (sponsorship track, evaluation/UI) are pending.

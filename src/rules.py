@@ -5,14 +5,21 @@ ELIGIBLE = {"quoted", "approved_exception"}  # thread statuses that may enter a 
 SHORTLIST_SIZE = 3
 
 
-def quote_flags(quote: dict, event: dict, track: str) -> list[str]:
-    """Which rules this quote breaks. An empty list means it is clean."""
+def quote_flags(quote: dict, event: dict, track: str, rulings: dict | None = None) -> list[str]:
+    """Which rules this quote breaks. An empty list means it is clean.
+
+    `rulings` is the operator's stored permission for this event, if any. It can raise the
+    advance limit and allow a stated overage; it never tightens the event's own rules.
+    """
+    limits = {**event.get("standing_rulings", {}), **(rulings or {})}
     flags = []
     # Compare totals (price x people), so we never divide and never touch floats.
-    if quote["price_per_head"] * event["people"] > track_budget(event, track):
+    tolerance = limits.get("over_budget_tolerance_inr", 0)
+    if quote["price_per_head"] * event["people"] > track_budget(event, track) + tolerance:
         flags.append("over_budget")
     advance = quote.get("advance_pct")
-    if advance is not None and advance > event["standing_rulings"]["max_advance_pct"]:
+    limit = limits.get("max_advance_pct")
+    if advance is not None and limit is not None and advance > limit:
         flags.append("advance_above_limit")
     return flags
 

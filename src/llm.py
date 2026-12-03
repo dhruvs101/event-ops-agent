@@ -15,6 +15,8 @@ MODELS = {
     "persona": os.getenv("PERSONA_MODEL", "openai/gpt-oss-20b"),
     "classifier": os.getenv("CLASSIFIER_MODEL", "openai/gpt-oss-120b"),
     "extractor": os.getenv("EXTRACTOR_MODEL", "openai/gpt-oss-120b"),
+    "drafter": os.getenv("DRAFTER_MODEL", "openai/gpt-oss-20b"),
+    "negotiator": os.getenv("NEGOTIATOR_MODEL", "openai/gpt-oss-120b"),
 }
 CACHE_PATH = Path("logs/llm_cache.json")
 MAX_RETRIES = 4
@@ -125,3 +127,28 @@ def call_tool(role, system, user, tool, *, temperature=0.0, seed=0, client=None)
         "tool_choice": {"type": "function", "function": {"name": tool["function"]["name"]}},
     }
     return _complete(request, seed, client, _tool_arguments)
+
+
+def chat_tools(role, messages, tools, *, temperature=0.0, client=None):
+    """One turn of a tool-calling loop. Returns the raw message (content + tool_calls).
+
+    This is deliberately not cached. The messages contain the results of earlier tool
+    calls, so the request is different on every step; caching would hide the loop. The
+    negotiator is bounded to a handful of calls per thread, so the quota cost is small.
+    """
+    request = {
+        "model": MODELS[role],
+        "messages": messages,
+        "temperature": temperature,
+        "tools": tools,
+        "tool_choice": "auto",
+    }
+    client = client or get_client()
+    for attempt in range(MAX_RETRIES):
+        try:
+            response = client.chat.completions.create(**request)
+            return response.choices[0].message
+        except RETRYABLE:
+            if attempt == MAX_RETRIES - 1:
+                raise
+            time.sleep(2 ** attempt)
