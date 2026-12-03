@@ -82,19 +82,26 @@ class Clock:                      # one per run, persisted in SQLite
     def now(self) -> int          # simulated day, 0 = today
     def advance(self, days: int) -> int
 
-# src/mailbox.py
+# src/mailbox.py — cursor based, not consuming
 class Mailbox:
-    def send(self, thread_key: str, body: str, *, deliver_at: int) -> None
-    def due(self, now: int) -> list[dict]        # messages whose deliver_at <= now
-    def take(self, thread_key: str) -> str | None
-    def waiting(self) -> list[str]               # thread keys with a message pending
+    def send(self, thread_key: str, body: str, *, deliver_at: int) -> int
+    def take(self, thread_key: str, *, after_id: int = 0, now: int) -> dict | None
+    def count_due(self, thread_key: str, *, after_id: int = 0, now: int) -> int
+    def waiting(self, *, now: int) -> list[str]      # threads with a due message
 ```
+
+**Why a cursor and not a queue.** A consuming `take()` is at-most-once: if the process
+dies after the node reads the message but before the checkpoint is written, the reply is
+gone. A cursor (`after_id`, carried in thread state as `last_message_id`) re-reads the same
+message on replay. At-least-once, never silently dropped. Re-classifying a reply is
+harmless; losing one is not.
 
 Storage: SQLite, one file per run (`logs/<event-slug>.db`), alongside the checkpoints.
 `Mailbox` and `Ledger` open their own connections to the same file.
 
-**Done when:** send a message with `deliver_at = now + 2`, advance one day, assert `due()`
-is empty; advance another, assert it appears once and only once.
+**Done when:** send a message with `deliver_at = now + 2`, advance one day, assert it is not
+due; advance another, assert it is; read it twice with the same cursor and assert both reads
+return it.
 
 **LangGraph:** none directly. This is the substrate the rest sits on.
 
