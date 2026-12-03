@@ -82,3 +82,15 @@ def test_waiting_lists_due_threads_once_in_a_stable_order(tmp_path):
 
     assert box.waiting(now=0) == ["GDG:cat_01"]
     assert box.waiting(now=1) == ["GDG:cat_01", "GDG:cat_02"]
+
+
+def test_the_same_ref_posts_the_message_only_once(tmp_path):
+    """A replay after a crash must not send the same message twice."""
+    box = Mailbox(str(tmp_path / "ops.db"))
+
+    first = box.send("GDG:cat_01", "hello", deliver_at=0, ref="GDG:cat_01:outreach:1")
+    second = box.send("GDG:cat_01", "hello again", deliver_at=0, ref="GDG:cat_01:outreach:1")
+
+    assert first == second == 1
+    assert box.count_due("GDG:cat_01", now=0) == 1
+

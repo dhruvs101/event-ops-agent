@@ -20,18 +20,37 @@ class Mailbox:
                        id INTEGER PRIMARY KEY AUTOINCREMENT,
                        thread_key TEXT NOT NULL,
                        body TEXT NOT NULL,
-                       deliver_at INTEGER NOT NULL
+                       deliver_at INTEGER NOT NULL,
+                       ref TEXT UNIQUE
                    )"""
             )
+            # A database created by Part 8a has no ref column. Add it in place, so an
+            # existing run does not have to be thrown away.
+            columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(messages)")}
+            if "ref" not in columns:
+                self.conn.execute("ALTER TABLE messages ADD COLUMN ref TEXT")
+            self.conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS messages_ref ON messages(ref)"
+            )
 
-    def send(self, thread_key: str, body: str, *, deliver_at: int) -> int:
-        """Queue a message for a thread. Returns its id, which is the read cursor."""
+    def send(
+        self, thread_key: str, body: str, *, deliver_at: int, ref: str | None = None
+    ) -> int:
+        """Queue a message for a thread. Returns its id, which is the read cursor.
+
+        ref makes the send idempotent: the same ref twice returns the first id and
+        inserts nothing. A replay after a crash must not post the same message twice.
+        """
         if deliver_at < 0:
             raise ValueError("deliver_at cannot be negative")
+        if ref is not None:
+            row = self.conn.execute("SELECT id FROM messages WHERE ref = ?", (ref,)).fetchone()
+            if row is not None:
+                return int(row["id"])
         with self.conn:
             cursor = self.conn.execute(
-                "INSERT INTO messages (thread_key, body, deliver_at) VALUES (?, ?, ?)",
-                (thread_key, body, deliver_at),
+                "INSERT INTO messages (thread_key, body, deliver_at, ref) VALUES (?, ?, ?, ?)",
+                (thread_key, body, deliver_at, ref),
             )
         return int(cursor.lastrowid)
 

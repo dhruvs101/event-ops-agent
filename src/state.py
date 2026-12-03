@@ -14,8 +14,10 @@ class ThreadState(TypedDict):
     action: str              # the last branch the thread was routed to
     quote: dict | None       # the extracted quote, once there is one
     flags: list[str]         # rules the quote breaks, e.g. over_budget
-    status: str              # open, quoted, needs_review, needs_approval, approved_exception,
-                             # needs_negotiation or dropped
+    status: str              # open, waiting, quoted, needs_review, needs_approval,
+                             # approved_exception, needs_negotiation or dropped
+    last_message_id: int     # mailbox cursor: the last message this thread has read
+    conversation: list[dict] # the messages exchanged, for a vendor that plays a role
     log: list[str]           # decision log, one entry per step
 
 
@@ -33,5 +35,7 @@ def new_thread(vendor_id: str, last_quote: int | None = None) -> ThreadState:
         "quote": None,
         "flags": [],
         "status": "open",
+        "last_message_id": 0,
+        "conversation": [],
         "log": [],
     }

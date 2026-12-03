@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -20,6 +21,9 @@ MAX_RETRIES = 4
 RETRYABLE = (RateLimitError, APIConnectionError, InternalServerError)
 
 _client = None
+# The cache is one JSON file. Parallel vendor branches share it, so reads and writes
+# are serialised in this process; os.replace makes each write atomic for other processes.
+_cache_lock = threading.Lock()
 
 
 def get_client() -> Groq:
@@ -43,7 +47,9 @@ def _read_cache() -> dict:
 
 def _write_cache(cache: dict) -> None:
     CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CACHE_PATH.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+    temp = CACHE_PATH.with_suffix(CACHE_PATH.suffix + ".tmp")
+    temp.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+    os.replace(temp, CACHE_PATH)  # atomic: a reader sees the old file or the new one
 
 
 def _messages(system: str, user: str) -> list[dict]:
@@ -64,9 +70,10 @@ def _tool_arguments(response) -> str:
 def _complete(request: dict, seed, client, pick) -> str:
     """Send a request with cache and retry. pick(response) pulls the text out of the reply."""
     key = _cache_key(request, seed)
-    cache = _read_cache()
-    if key in cache:
-        return cache[key]
+    with _cache_lock:
+        cache = _read_cache()
+        if key in cache:
+            return cache[key]
 
     client = client or get_client()
     for attempt in range(MAX_RETRIES):
@@ -79,8 +86,10 @@ def _complete(request: dict, seed, client, pick) -> str:
             time.sleep(2 ** attempt)  # wait 1s, 2s, 4s between tries
 
     text = pick(response)
-    cache[key] = text
-    _write_cache(cache)
+    with _cache_lock:
+        cache = _read_cache()  # re-read: another branch may have written while we waited
+        cache[key] = text
+        _write_cache(cache)
     return text
 
 

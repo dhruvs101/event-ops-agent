@@ -84,7 +84,8 @@ class Clock:                      # one per run, persisted in SQLite
 
 # src/mailbox.py — cursor based, not consuming
 class Mailbox:
-    def send(self, thread_key: str, body: str, *, deliver_at: int) -> int
+    def send(self, thread_key: str, body: str, *, deliver_at: int,
+             ref: str | None = None) -> int
     def take(self, thread_key: str, *, after_id: int = 0, now: int) -> dict | None
     def count_due(self, thread_key: str, *, after_id: int = 0, now: int) -> int
     def waiting(self, *, now: int) -> list[str]      # threads with a due message
@@ -95,6 +96,10 @@ dies after the node reads the message but before the checkpoint is written, the 
 gone. A cursor (`after_id`, carried in thread state as `last_message_id`) re-reads the same
 message on replay. At-least-once, never silently dropped. Re-classifying a reply is
 harmless; losing one is not.
+
+**Why `ref`.** A crash between `send` and the checkpoint makes the node run again. `ref`
+is unique per outgoing message, so the replay returns the first id instead of posting the
+same message twice. Same idea as `ledger.add(ref=...)`.
 
 Storage: SQLite, one file per run (`logs/<event-slug>.db`), alongside the checkpoints.
 `Mailbox` and `Ledger` open their own connections to the same file.
@@ -167,15 +172,16 @@ class EventState(TypedDict):
 send_all:   START -> [Send("vendor_thread", {...}) for each vendor] -> join
 ```
 
-- `vendor_thread` is the existing `graph.build_graph(...)` compiled as a subgraph.
+- `vendor_thread` runs the existing `graph.build_graph(...)` statelessly and returns one
+  result; the event graph owns the checkpoint for the whole fan-out.
 - `results` uses a reducer so parallel branches append instead of overwriting.
-- The join node runs once, only after every branch settles.
+- The join node is declared `defer=True`, so it runs once, only after every branch settles.
 
 **Done when:** a graph with three vendors records three results and the join node logs them
 in vendor-id order regardless of completion order; removing the reducer makes the test fail
 with two missing results.
 
-**LangGraph:** `Send`, `Annotated[list, operator.add]`, subgraph-as-node.
+**LangGraph:** `Send`, `Annotated[list, operator.add]`, `defer=True` for the join.
 
 ---
 
@@ -185,20 +191,29 @@ with two missing results.
 
 **Contract**
 
-- New node `await_reply`: if `Mailbox.take(thread_key)` has nothing, return
-  `{"status": "waiting"}` and end the branch. The thread parks; the checkpointer holds it.
-- `tick(days)` advances the clock, delivers due messages, resumes waiting threads with
-  `graph.invoke(None, config)`, and starts a chase for threads whose `sent_at + reply_after_days`
-  has passed with no reply.
-- A chase is a mailbox message, not an immediate reply.
+- New node `await_reply`: if `Mailbox.take(thread_key)` has nothing, call
+  `interrupt({"kind": "waiting", ...})`. The thread parks; the checkpointer holds the
+  interrupt. `tick(days)` reads the due message and resumes with
+  `Command(resume=message)`.
+- `tick(days)` advances the clock and resumes only the parked threads whose mail is due.
+  A thread with nothing due is not invoked at all, so waiting costs no model calls.
+- A chase is a mailbox message, not an immediate reply: the contact node generates the
+  reply and schedules it, then parks again.
 - `MAX_CHASES`/`MAX_FOLLOWUPS` still bound the loop (2 each, already in `graph.py`).
 
-**Done when:** (a) a thread with an empty mailbox parks as `waiting` and makes zero LLM calls;
-(b) after `tick(2)` with a due message it resumes and classifies; (c) killing the process
-between the send and the tick, then restarting and ticking, loses nothing and sends nothing
-twice.
+**Why not end the branch at `END`?** LangGraph treats `END` as terminal: `invoke(None,
+config)` on a finished thread returns the saved state and runs nothing. A parked thread has
+to be an interrupt, which is the one primitive that `Command(resume=...)` can continue.
+The interrupt value carries `kind: "waiting"`, so `pending_payload` can hide it from the
+operator console while `waiting_payload` exposes it to `tick`.
 
-**LangGraph:** resumption of a checkpointed thread; `Command(resume=...)` for interrupts only.
+**Done when:** (a) a thread with an empty mailbox parks as `waiting` and makes zero
+classifier/extractor calls; (b) after `tick(2)` with a due message it resumes and classifies;
+(c) killing the process between the send and the tick, then restarting and ticking, loses
+nothing and sends nothing twice.
+
+**LangGraph:** `interrupt` for parking, `Command(resume=...)` for resumption, one
+checkpointed thread per vendor so `tick` can address each one by its thread id.
 
 ---
 

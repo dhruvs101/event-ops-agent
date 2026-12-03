@@ -81,35 +81,86 @@ def drop_thread(state: ThreadState) -> dict:
     return {"action": "drop_thread", "status": "dropped", "log": state["log"] + [entry]}
 
 
-def make_contact_node(action: str, kind: str, count_key: str, vendor):
-    """Node that contacts the vendor again (follow-up or chase) and stores the new reply."""
-
-    def node(state: ThreadState) -> dict:
-        vendor_id = state["vendor_id"]
-        count = state[count_key] + 1
-        round_no = state["round_no"] + 1
-        reply = vendor(vendor_id, kind, round_no)
-        entries = [
-            f"{vendor_id}: routed to {action} (attempt {count})",
-            reply_entry(vendor_id, reply),
-        ]
-        return {
-            "action": action,
-            count_key: count,
-            "round_no": round_no,
-            "reply_text": reply,
-            "log": state["log"] + entries,
-        }
-
-    return node
+def _reply_text(vendor, vendor_id, kind, round_no, conversation):
+    """Call a VendorService if it has reply(), otherwise the legacy callable."""
+    if hasattr(vendor, "reply"):
+        return vendor.reply(vendor_id, conversation)
+    return vendor(vendor_id, kind, round_no)
 
 
-def build_graph(client=None, vendor=get_reply, checkpointer=None, event=None, track="catering"):
+def _outreach_body(event, track):
+    if event:
+        return (
+            f"Hello, we are organising {event['name']} for {event['people']} people "
+            f"on {event['date']}. Can you quote for {track}?"
+        )
+    return "Hello, can you send a quote for our event?"
+
+
+def _contact_body(kind, round_no, event):
+    if kind == "followup":
+        return f"Following up on our enquiry (round {round_no}). Could you send the details?"
+    return f"Checking in again (round {round_no}). Are you able to quote?"
+
+
+def build_graph(
+    client=None,
+    vendor=get_reply,
+    checkpointer=None,
+    event=None,
+    track="catering",
+    mailbox=None,
+    clock=None,
+    event_name="event",
+    delay_for=None,
+):
+    """The per-vendor thread.
+
+    With no mailbox this is the synchronous Part 2 graph: every contact returns a reply
+    immediately. With a mailbox, a contact schedules the vendor's reply for a future day
+    and the thread parks in await_reply until tick() resumes it.
+    """
+    waiting = mailbox is not None
+    if waiting and checkpointer is None:
+        raise ValueError("a waiting graph needs a checkpointer: a parked thread must be saved")
+    delay_for = delay_for or (lambda vendor_id: 0)
+
+    def thread_key(vendor_id: str) -> str:
+        return f"{event_name}:{vendor_id}"
+
     def outreach(state: ThreadState) -> dict:
         vendor_id = state["vendor_id"]
-        reply = vendor(vendor_id, "outreach", 1)
-        entries = [f"{vendor_id}: outreach sent", reply_entry(vendor_id, reply)]
-        return {"round_no": 1, "reply_text": reply, "log": state["log"] + entries}
+        conversation = state["conversation"] + [
+            {
+                "role": "agent",
+                "kind": "outreach",
+                "round": 1,
+                "body": _outreach_body(event, track),
+            }
+        ]
+        if hasattr(vendor, "send"):
+            vendor.send(vendor_id, "outreach", conversation[-1]["body"])
+        reply = _reply_text(vendor, vendor_id, "outreach", 1, conversation)
+        update = {
+            "round_no": 1,
+            "reply_text": "" if waiting else reply,
+            "conversation": conversation + [{"role": "vendor", "body": reply}],
+        }
+        entries = [f"{vendor_id}: outreach sent"]
+        if waiting:
+            deliver_at = clock.now() + delay_for(vendor_id)
+            mailbox.send(
+                thread_key(vendor_id),
+                reply,
+                deliver_at=deliver_at,
+                ref=f"{thread_key(vendor_id)}:outreach:1",
+            )
+            update.update({"status": "waiting", "action": "outreach"})
+            entries.append(f"{vendor_id}: reply scheduled for day {deliver_at}")
+        else:
+            entries.append(reply_entry(vendor_id, reply))
+        update["log"] = state["log"] + entries
+        return update
 
     def classify(state: ThreadState) -> dict:
         result = classify_reply(
@@ -117,6 +168,26 @@ def build_graph(client=None, vendor=get_reply, checkpointer=None, event=None, tr
         )
         entry = f'{state["vendor_id"]}: classified as {result.label} ({result.reason})'
         return {"label": result.label, "reason": result.reason, "log": state["log"] + [entry]}
+
+    def await_reply(state: ThreadState) -> dict:
+        vendor_id = state["vendor_id"]
+        key = thread_key(vendor_id)
+        message = mailbox.take(key, after_id=state["last_message_id"], now=clock.now())
+        if message is None:
+            # Park. The checkpointer saves this point; tick() resumes with the message.
+            message = interrupt(
+                {"kind": "waiting", "vendor_id": vendor_id, "thread_key": key, "day": clock.now()}
+            )
+        if not isinstance(message, dict) or "id" not in message or "body" not in message:
+            raise ValueError("await_reply needs a mailbox message with id and body")
+        entry = f"{vendor_id}: reply delivered (message {message['id']})"
+        return {
+            "reply_text": message["body"],
+            "last_message_id": message["id"],
+            "status": "open",
+            "action": "await_reply",
+            "log": state["log"] + [entry],
+        }
 
     def handle_quote(state: ThreadState) -> dict:
         vendor_id = state["vendor_id"]
@@ -143,6 +214,49 @@ def build_graph(client=None, vendor=get_reply, checkpointer=None, event=None, tr
             "log": state["log"] + entries,
         }
 
+    def make_contact_node(action: str, kind: str, count_key: str):
+        """Node that contacts the vendor again (follow-up or chase)."""
+
+        def node(state: ThreadState) -> dict:
+            vendor_id = state["vendor_id"]
+            count = state[count_key] + 1
+            round_no = state["round_no"] + 1
+            conversation = state["conversation"] + [
+                {
+                    "role": "agent",
+                    "kind": kind,
+                    "round": round_no,
+                    "body": _contact_body(kind, round_no, event),
+                }
+            ]
+            if hasattr(vendor, "send"):
+                vendor.send(vendor_id, kind, conversation[-1]["body"])
+            reply = _reply_text(vendor, vendor_id, kind, round_no, conversation)
+            update = {
+                "action": action,
+                count_key: count,
+                "round_no": round_no,
+                "reply_text": "" if waiting else reply,
+                "conversation": conversation + [{"role": "vendor", "body": reply}],
+            }
+            entries = [f"{vendor_id}: routed to {action} (attempt {count})"]
+            if waiting:
+                deliver_at = clock.now() + delay_for(vendor_id)
+                mailbox.send(
+                    thread_key(vendor_id),
+                    reply,
+                    deliver_at=deliver_at,
+                    ref=f"{thread_key(vendor_id)}:{kind}:{round_no}",
+                )
+                update["status"] = "waiting"
+                entries.append(f"{vendor_id}: reply scheduled for day {deliver_at}")
+            else:
+                entries.append(reply_entry(vendor_id, reply))
+            update["log"] = state["log"] + entries
+            return update
+
+        return node
+
     builder = StateGraph(ThreadState)
     builder.add_node("outreach", outreach)
     builder.add_node("classify", classify)
@@ -150,21 +264,26 @@ def build_graph(client=None, vendor=get_reply, checkpointer=None, event=None, tr
     builder.add_node("renegotiate", make_action_node("renegotiate", "needs_negotiation"))
     builder.add_node("drop_thread", drop_thread)
     builder.add_node("escalate", escalate)
-    builder.add_node(
-        "ask_followup", make_contact_node("ask_followup", "followup", "followup_count", vendor)
-    )
-    builder.add_node("chase", make_contact_node("chase", "chase", "chase_count", vendor))
+    builder.add_node("ask_followup", make_contact_node("ask_followup", "followup", "followup_count"))
+    builder.add_node("chase", make_contact_node("chase", "chase", "chase_count"))
 
     builder.add_edge(START, "outreach")
-    builder.add_edge("outreach", "classify")
+    if waiting:
+        builder.add_node("await_reply", await_reply)
+        builder.add_edge("outreach", "await_reply")
+        builder.add_edge("await_reply", "classify")
+        builder.add_edge("ask_followup", "await_reply")
+        builder.add_edge("chase", "await_reply")
+    else:
+        builder.add_edge("outreach", "classify")
+        builder.add_edge("ask_followup", "classify")
+        builder.add_edge("chase", "classify")
+
     builder.add_conditional_edges("classify", route_by_label, ROUTES)
     builder.add_conditional_edges(
         "handle_quote", route_after_quote, {"escalate": "escalate", "end": END}
     )
     for end_node in ("renegotiate", "drop_thread", "escalate"):
         builder.add_edge(end_node, END)
-    # The loops: after contacting the vendor again, classify the new reply.
-    builder.add_edge("ask_followup", "classify")
-    builder.add_edge("chase", "classify")
 
     return builder.compile(checkpointer=checkpointer)
