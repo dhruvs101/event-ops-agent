@@ -1,8 +1,8 @@
 # Event-ops agent
 
-A simulated event manager built with LangGraph. It runs catering, decor/goodies and
-sponsorship conversations with simulated vendors and pauses for operator decisions.
-Work in progress.
+A simulated event manager built with LangGraph. It runs catering and sponsorship
+conversations with simulated vendors, pauses once for an operator decision, and keeps every
+rupee in a plain-arithmetic ledger. Everything is simulated; nothing is sent or paid.
 
 ## Run
 
@@ -18,14 +18,47 @@ Work in progress.
 
 # drafting, negotiation and a ruling that survives a new run
 .venv\Scripts\python.exe -m scripts.negotiation_demo --offline --fresh
+
+# ten failure-mode scenarios, seven metrics, a Markdown report
+.venv\Scripts\python.exe -m scripts.eval --offline
+
+# replay-mode UI: no key needed
+.venv\Scripts\python.exe -m streamlit run ui/app.py
 ```
 
 ## Status
 
-Parts 1-6 and 8-10 are built and tested. Part 8 adds a simulated clock, a cursor-based
+Parts 1-6 and 8-11 are built and tested. Part 8 adds a simulated clock, a cursor-based
 mailbox, vendors that play a role, `Send` fan-out, and waiting threads resumed by `tick()`.
 Part 9 adds a drafted first message, a bounded tool-calling negotiator, and operator rulings
 stored in the `Store` so a later run does not re-flag what a human already allowed.
 Part 10 adds explainable cafe discovery, a validated sponsorship pitch, a second thread where
 money is income (confirmed vs tentative), and a supervisor that runs both tracks for one
-operator approval. Part 11 (evaluation harness and UI) is pending.
+operator approval. Part 11 adds the evaluation harness, streaming updates and the Streamlit
+view.
+
+## Evaluation
+
+`scripts/eval.py` drives the workflow as a client and writes `eval/report.md`. It runs ten
+scenarios twice: a control run and a run killed between two contacts. Offline, the classifier
+and extractor are keyword rules, so the numbers reproduce exactly.
+
+| Metric | What it measures |
+|---|---|
+| `closed_within_budget` | a vendor was confirmed and the commitment fits the track budget |
+| `closed_before_deadline` | confirmation happened by the event date on the simulated calendar |
+| `restart_survival` | the restarted run has identical messages, ledger refs and state |
+| `classifier_macro_f1` | mean F1 over five labels on 40 hand-labelled vendor replies |
+| `llm_calls_per_event` | cold model calls per scenario |
+| `cache_hit_rate` | warm-pass hits divided by hits plus cold calls |
+| `wall_clock_per_event` | mean warm-pass wall clock per scenario |
+
+## UI and tracing
+
+`ui/app.py` is a thin Streamlit page over `src/dashboard.py` and `src/streaming.py`. It runs
+an event, shows both tracks and the ledger, and offers the one operator approval. Replay
+mode is the default; `UI_LIVE=1` switches the classifier and extractor to Groq.
+
+LangSmith tracing needs no code change: set `LANGCHAIN_TRACING_V2=true`, `LANGCHAIN_API_KEY`
+and `LANGCHAIN_PROJECT` in `.env` (see `.env.example`) before a live run.
+
