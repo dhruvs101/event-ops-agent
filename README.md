@@ -62,3 +62,26 @@ mode is the default; `UI_LIVE=1` switches the classifier and extractor to Groq.
 LangSmith tracing needs no code change: set `LANGCHAIN_TRACING_V2=true`, `LANGCHAIN_API_KEY`
 and `LANGCHAIN_PROJECT` in `.env` (see `.env.example`) before a live run.
 
+## Deploy on Streamlit Community Cloud
+
+The app is public and replay mode needs no key, so deployment is a repository selection and
+one click:
+
+1. Sign in at <https://share.streamlit.io> with GitHub.
+2. Choose **Create app** and select `dhruvs101/event-ops-agent`, branch `main`.
+3. Set **Main file path** to `ui/app.py`.
+4. Open **Advanced settings** and choose **Python 3.12** (Community Cloud ignores
+   `runtime.txt`; the version comes from this dialog).
+5. Click **Deploy**.
+
+No secrets are required for the default replay mode. To use Groq for classification and
+extraction, add these under **Settings → Secrets**:
+
+```toml
+UI_LIVE = "1"
+GROQ_API_KEY = "your_key"
+```
+
+The page keeps one event per browser session and never sends a real message or payment, so a
+public URL is safe to share.
+
