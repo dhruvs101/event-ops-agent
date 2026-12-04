@@ -22,8 +22,10 @@ Work in progress.
 
 ## Status
 
-Parts 1-6, 8 and 9 are built and tested. Part 8 adds a simulated clock, a cursor-based
+Parts 1-6 and 8-10 are built and tested. Part 8 adds a simulated clock, a cursor-based
 mailbox, vendors that play a role, `Send` fan-out, and waiting threads resumed by `tick()`.
 Part 9 adds a drafted first message, a bounded tool-calling negotiator, and operator rulings
 stored in the `Store` so a later run does not re-flag what a human already allowed.
-Parts 10-11 (sponsorship track, evaluation/UI) are pending.
+Part 10 adds explainable cafe discovery, a validated sponsorship pitch, a second thread where
+money is income (confirmed vs tentative), and a supervisor that runs both tracks for one
+operator approval. Part 11 (evaluation harness and UI) is pending.

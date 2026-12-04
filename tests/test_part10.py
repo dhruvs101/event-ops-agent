@@ -8,10 +8,14 @@ from src.cafes import load_cafes, validate_cafes
 from src.classifier import classify_reply
 from src.discovery import explain, rank_cafes, score_cafe
 from src.event_spec import load_event
+from src.graph import build_graph
 from src.ledger import Ledger, LedgerError
+from src.persistence import open_checkpointer
 from src.pitch import draft_pitch, template
+from src.runner import decide, pending_payload, run_or_resume, thread_config
 from src.sponsor_state import new_sponsor
 from src.sponsorship import build_sponsor_graph
+from src.supervisor import build_supervisor_graph, new_supervisor_state
 
 EVENT = load_event("spec/event.json")  # 80 people, target 15,000, area north
 
@@ -373,3 +377,160 @@ def test_catering_remains_the_default_label_set(make_client):
 
     assert result.label == "quote_received"
     assert "vendor" in client.calls[0]["messages"][0]["content"].lower()
+
+
+# ================================================================ F11: supervisor
+
+def open_supervisor(
+    tmp_path,
+    make_client,
+    *,
+    cafe_replies=("We can sponsor Rs 15000.",),
+    sponsor_labels=("interested",),
+    vendor_reply="Rs 260 per head.",
+    event=None,
+):
+    event = event or EVENT
+    ledger = Ledger(str(tmp_path / "t.db"))
+    ledger.ensure_funds(event)
+    vendor_graph = build_graph(
+        client=make_client(*labels("quote_received")),
+        vendor=lambda vendor_id, kind, round_no: vendor_reply,
+        event=event,
+        track="catering",
+    )
+    cafe_record = {
+        "cafe_id": "cafe_01",
+        "name": "Campus Brew",
+        "area": "north",
+        "footfall": 1200,
+        "interests": ["students", "technology", "career"],
+        "past_sponsor": True,
+        "budget_range": [10000, 20000],
+    }
+    service = FakeCafe(*cafe_replies)
+    sponsor_client = make_client(*labels(*sponsor_labels))
+    saver = open_checkpointer(str(tmp_path / "t.db"))
+    graph = build_supervisor_graph(
+        event=event,
+        event_name="e",
+        vendor_graph=vendor_graph,
+        cafes=[cafe_record],
+        cafe_service=service,
+        ledger=ledger,
+        sponsor_client=sponsor_client,
+        out_dir=str(tmp_path),
+        pitcher=fixed_pitch,
+        checkpointer=saver,
+    )
+    config = thread_config("e", "event")
+    return graph, ledger, saver, config, cafe_record
+
+
+def test_the_supervisor_runs_both_tracks_and_pauses_for_one_approval(tmp_path, make_client):
+    graph, ledger, saver, config, cafe_record = open_supervisor(tmp_path, make_client)
+
+    how, state = run_or_resume(
+        graph, config, new_supervisor_state(EVENT, "e", ["cat_01"], [cafe_record])
+    )
+
+    assert how == "started"
+    assert len(state["results"]) == 2
+    assert state["shortlists"]["catering"][0]["vendor_id"] == "cat_01"
+    assert state["shortlists"]["sponsorship"][0]["cafe_id"] == "cafe_01"
+    payload = pending_payload(graph, config)
+    assert payload["kind"] == "event_plan"
+    assert payload["options"] == ["approve", "reject"]
+    assert ledger.sponsorship_income() == 15000
+    saver.conn.close()
+    ledger.close()
+
+
+def test_approving_the_plan_confirms_a_held_sponsor_once(tmp_path, make_client):
+    graph, ledger, saver, config, cafe_record = open_supervisor(
+        tmp_path,
+        make_client,
+        cafe_replies=("We can sponsor Rs 5000.", "We can sponsor Rs 5000."),
+        sponsor_labels=("interested", "interested"),
+    )
+
+    _, state = run_or_resume(
+        graph, config, new_supervisor_state(EVENT, "e", ["cat_01"], [cafe_record])
+    )
+    assert state["shortlists"]["sponsorship"][0]["status"] == "needs_approval"
+    assert ledger.tentative() == 5000
+    assert ledger.sponsorship_income() == 0
+
+    state = decide(graph, config, {"decision": "approve"})
+
+    assert state["status"] == "approved"
+    assert ledger.tentative() == 5000          # the promise is still visible
+    assert ledger.sponsorship_income() == 5000  # but only the confirmation spends
+    assert ledger.balance() == EVENT["budget_inr"] + 5000
+    saver.conn.close()
+    ledger.close()
+
+
+def test_both_tracks_share_one_ledger_after_confirmation(tmp_path, make_client):
+    graph, ledger, saver, config, cafe_record = open_supervisor(
+        tmp_path,
+        make_client,
+        cafe_replies=("We can sponsor Rs 5000.", "We can sponsor Rs 5000."),
+        sponsor_labels=("interested", "interested"),
+    )
+
+    _, state = run_or_resume(
+        graph, config, new_supervisor_state(EVENT, "e", ["cat_01"], [cafe_record])
+    )
+    state = decide(graph, config, {"decision": "approve"})
+
+    # One ledger holds the budget and the confirmed sponsorship. Catering has committed
+    # nothing yet, so the confirmed balance is the starting money plus the sponsor.
+    assert ledger.balance() == EVENT["budget_inr"] + 5000
+    assert ledger.sponsorship_income() == 5000
+    assert ledger.committed("catering") == 0
+    assert state["shortlists"]["sponsorship"][0]["status"] == "confirmed"
+    saver.conn.close()
+    ledger.close()
+
+
+def test_a_zero_sponsorship_target_skips_the_cafe_list(tmp_path, make_client):
+    event = {**EVENT, "sponsorship_target_inr": 0}
+    graph, ledger, saver, config, cafe_record = open_supervisor(
+        tmp_path, make_client, event=event
+    )
+
+    _, state = run_or_resume(
+        graph, config, new_supervisor_state(event, "e", ["cat_01"], [cafe_record])
+    )
+
+    assert state["cafe_ids"] == []
+    assert state["shortlists"]["sponsorship"] == []
+    assert [r["track"] for r in state["results"]] == ["catering"]
+    payload = pending_payload(graph, config)
+    assert payload["kind"] == "event_plan"
+    assert payload["sponsorship"] == []
+    saver.conn.close()
+    ledger.close()
+
+
+def test_resuming_a_paused_supervisor_does_not_repeat_a_track(tmp_path, make_client):
+    graph, ledger, saver, config, cafe_record = open_supervisor(tmp_path, make_client)
+
+    _, first = run_or_resume(
+        graph, config, new_supervisor_state(EVENT, "e", ["cat_01"], [cafe_record])
+    )
+    entries_before = ledger.entries()
+
+    # A restart sees the saved interrupt and returns it: neither track runs again, so the
+    # reducer does not append the results twice and the ledger does not grow a second time.
+    how, second = run_or_resume(
+        graph, config, new_supervisor_state(EVENT, "e", ["cat_01"], [cafe_record])
+    )
+
+    assert how == "waiting"
+    assert second["results"] == first["results"]
+    assert ledger.entries() == entries_before
+    assert [e["kind"] for e in ledger.entries()].count("sponsorship_confirmed") == 1
+    saver.conn.close()
+    ledger.close()
