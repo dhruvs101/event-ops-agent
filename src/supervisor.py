@@ -167,9 +167,16 @@ def build_supervisor_graph(
 
     def catering_node(payload: dict) -> dict:
         state = catering.invoke(new_event(event_name, "catering", payload["vendor_ids"]))
+        # Vendor logs live in each result because the fan-out branches run in parallel.
+        # Flatten them in vendor-id order so the parent log reads like a story.
+        vendor_logs = []
+        results = []
+        for result in sorted(state["results"], key=lambda item: item["vendor_id"]):
+            vendor_logs.extend(result.get("log", []))
+            results.append({key: value for key, value in result.items() if key != "log"})
         return {
-            "results": [{"track": "catering", **result} for result in state["results"]],
-            "log": state["log"],
+            "results": [{"track": "catering", **result} for result in results],
+            "log": vendor_logs + state["log"],
         }
 
     def sponsorship_node(payload: dict) -> dict:

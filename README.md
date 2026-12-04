@@ -55,9 +55,12 @@ and extractor are keyword rules, so the numbers reproduce exactly.
 
 ## UI and tracing
 
-`ui/app.py` is a thin Streamlit page over `src/dashboard.py` and `src/streaming.py`. It runs
-an event, shows both tracks and the ledger, and offers the one operator approval. Replay
-mode is the default; `UI_LIVE=1` switches the classifier and extractor to Groq.
+`ui/app.py` is a thin Streamlit page over `src/dashboard.py` and `src/streaming.py`. It asks
+for the event and budget, ranks the cafes with reasons, replays every simulated message, and
+offers the one operator approval. Replay mode is the default. The sidebar has a **Live mode
+(Groq)** toggle for classification and extraction; it is disabled until `GROQ_API_KEY` is
+set. `UI_LIVE=1` makes Live the default for a new session. Vendor and cafe messages stay
+scripted in both modes.
 
 LangSmith tracing needs no code change: set `LANGCHAIN_TRACING_V2=true`, `LANGCHAIN_API_KEY`
 and `LANGCHAIN_PROJECT` in `.env` (see `.env.example`) before a live run.
@@ -74,13 +77,17 @@ one click:
    `runtime.txt`; the version comes from this dialog).
 5. Click **Deploy**.
 
-No secrets are required for the default replay mode. To use Groq for classification and
-extraction, add these under **Settings → Secrets**:
+No secrets are required for the default replay mode. To enable the **Live mode** toggle,
+add the key under **Settings → Secrets** and reboot the app:
 
 ```toml
-UI_LIVE = "1"
 GROQ_API_KEY = "your_key"
+# optional: start new sessions in Live mode
+UI_LIVE = "1"
 ```
+
+Live mode uses Groq only for classification and extraction. It never sends a real vendor
+message, charges a real card or signs a real agreement.
 
 The page keeps one event per browser session and never sends a real message or payment, so a
 public URL is safe to share.

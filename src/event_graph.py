@@ -54,6 +54,10 @@ def build_event_graph(vendor_graph, event_name: str, track: str):
                     "status": state["status"],
                     "quote": state["quote"],
                     "flags": state["flags"],
+                    # The vendor thread keeps the readable steps (outreach, classification,
+                    # extraction, chases). The supervisor merges them into the parent log so
+                    # the UI can show what each vendor thread actually did.
+                    "log": state["log"],
                 }
             ]
         }
