@@ -1,0 +1,19 @@
+{
+  "id": "10",
+  "name": "Slow reply, still before the deadline",
+  "injected": "vendor takes six days",
+  "event": {"date": "2026-12-20"},
+  "vendors": [
+    {"vendor_id": "cat_01", "delay_days": 6, "replies": ["Rs 245 per head."]},
+    {"vendor_id": "cat_02", "delay_days": 1, "replies": [""]},
+    {"vendor_id": "cat_03", "delay_days": 1, "replies": ["We are not able to help with this event."]}
+  ],
+  "operator": {"default": "reject", "accept": []},
+  "expect": {
+    "vendor_statuses": {"cat_01": "quoted", "cat_02": "dropped", "cat_03": "dropped"},
+    "shortlist_size": 1,
+    "confirmed": true,
+    "track_flags": ["only_one_vendor_left"],
+    "renegotiations": {}
+  }
+}

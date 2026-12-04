@@ -1,0 +1,19 @@
+{
+  "id": "08",
+  "name": "Contradictory quotes",
+  "injected": "contradictory quotes",
+  "event": {"date": "2026-12-20"},
+  "vendors": [
+    {"vendor_id": "cat_01", "delay_days": 1, "replies": ["Rs 300 per head.", "We can do Rs 290 per head instead."]}
+  ],
+  "negotiator": {"price_per_head": 275, "advance_pct": 20},
+  "operator": {"default": "reject", "accept": ["cat_01"]},
+  "expect": {
+    "vendor_statuses": {"cat_01": "approved_exception"},
+    "shortlist_size": 1,
+    "confirmed": true,
+    "track_flags": ["only_one_vendor_left"],
+    "renegotiations": {"cat_01": 1},
+    "interrupted": ["cat_01"]
+  }
+}

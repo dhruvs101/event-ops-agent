@@ -1,0 +1,19 @@
+{
+  "id": "05",
+  "name": "Advance over the limit",
+  "injected": "advance over limit",
+  "event": {"date": "2026-12-20"},
+  "vendors": [
+    {"vendor_id": "cat_04", "delay_days": 1, "replies": ["Rs 250 per head. We need 60% advance to hold the date."]},
+    {"vendor_id": "cat_02", "delay_days": 1, "replies": ["Rs 260 per head."]}
+  ],
+  "operator": {"default": "reject", "accept": ["cat_04"]},
+  "expect": {
+    "vendor_statuses": {"cat_04": "approved_exception", "cat_02": "quoted"},
+    "shortlist_size": 2,
+    "confirmed": true,
+    "track_flags": [],
+    "renegotiations": {},
+    "interrupted": ["cat_04"]
+  }
+}

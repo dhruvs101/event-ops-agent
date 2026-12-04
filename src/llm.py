@@ -27,6 +27,22 @@ _client = None
 # are serialised in this process; os.replace makes each write atomic for other processes.
 _cache_lock = threading.Lock()
 
+# Counters for the evaluation harness. They count model calls, not messages: a cache hit
+# is a call the workflow avoided, which is exactly what the cost budget measures.
+_stats_lock = threading.Lock()
+_stats = {"calls": 0, "hits": 0}
+
+
+def reset_stats() -> None:
+    with _stats_lock:
+        _stats["calls"] = 0
+        _stats["hits"] = 0
+
+
+def get_stats() -> dict:
+    with _stats_lock:
+        return dict(_stats)
+
 
 def get_client() -> Groq:
     """Build the Groq client on first use, so importing this file needs no key."""
@@ -75,6 +91,8 @@ def _complete(request: dict, seed, client, pick) -> str:
     with _cache_lock:
         cache = _read_cache()
         if key in cache:
+            with _stats_lock:
+                _stats["hits"] += 1
             return cache[key]
 
     client = client or get_client()
@@ -87,6 +105,8 @@ def _complete(request: dict, seed, client, pick) -> str:
                 raise
             time.sleep(2 ** attempt)  # wait 1s, 2s, 4s between tries
 
+    with _stats_lock:
+        _stats["calls"] += 1
     text = pick(response)
     with _cache_lock:
         cache = _read_cache()  # re-read: another branch may have written while we waited
@@ -144,6 +164,8 @@ def chat_tools(role, messages, tools, *, temperature=0.0, client=None):
         "tool_choice": "auto",
     }
     client = client or get_client()
+    with _stats_lock:
+        _stats["calls"] += 1
     for attempt in range(MAX_RETRIES):
         try:
             response = client.chat.completions.create(**request)

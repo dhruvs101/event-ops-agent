@@ -1,0 +1,20 @@
+{
+  "id": "03",
+  "name": "Price holds above the cap",
+  "injected": "vendor raises price",
+  "event": {"date": "2026-12-20"},
+  "vendors": [
+    {"vendor_id": "cat_01", "delay_days": 1, "replies": ["Rs 300 per head.", "Rs 300 per head."]},
+    {"vendor_id": "cat_02", "delay_days": 1, "replies": ["Rs 250 per head."]}
+  ],
+  "negotiator": {"price_per_head": 275, "advance_pct": 20},
+  "operator": {"default": "reject", "accept": []},
+  "expect": {
+    "vendor_statuses": {"cat_01": "dropped", "cat_02": "quoted"},
+    "shortlist_size": 1,
+    "confirmed": true,
+    "track_flags": ["only_one_vendor_left"],
+    "renegotiations": {"cat_01": 1},
+    "interrupted": ["cat_01"]
+  }
+}

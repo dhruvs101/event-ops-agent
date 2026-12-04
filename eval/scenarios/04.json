@@ -1,0 +1,19 @@
+{
+  "id": "04",
+  "name": "Drops out after a counter",
+  "injected": "vendor drops out after quoting",
+  "event": {"date": "2026-12-20"},
+  "vendors": [
+    {"vendor_id": "cat_01", "delay_days": 1, "replies": ["Rs 300 per head.", "We are not able to offer that."]},
+    {"vendor_id": "cat_02", "delay_days": 1, "replies": ["Rs 250 per head."]}
+  ],
+  "negotiator": {"price_per_head": 275, "advance_pct": 20},
+  "operator": {"default": "reject", "accept": []},
+  "expect": {
+    "vendor_statuses": {"cat_01": "dropped", "cat_02": "quoted"},
+    "shortlist_size": 1,
+    "confirmed": true,
+    "track_flags": ["only_one_vendor_left"],
+    "renegotiations": {"cat_01": 1}
+  }
+}

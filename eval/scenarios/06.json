@@ -1,0 +1,19 @@
+{
+  "id": "06",
+  "name": "Every vendor over budget",
+  "injected": "all vendors over budget",
+  "event": {"date": "2026-12-20"},
+  "vendors": [
+    {"vendor_id": "cat_01", "delay_days": 1, "replies": ["Rs 300 per head."]},
+    {"vendor_id": "cat_02", "delay_days": 1, "replies": ["Rs 320 per head."]}
+  ],
+  "operator": {"default": "reject", "accept": []},
+  "expect": {
+    "vendor_statuses": {"cat_01": "dropped", "cat_02": "dropped"},
+    "shortlist_size": 0,
+    "confirmed": false,
+    "track_flags": ["no_vendors_left"],
+    "renegotiations": {},
+    "interrupted": ["cat_01", "cat_02"]
+  }
+}

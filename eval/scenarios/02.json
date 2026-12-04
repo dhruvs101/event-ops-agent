@@ -1,0 +1,19 @@
+{
+  "id": "02",
+  "name": "Ghosted twice",
+  "injected": "vendor ghosts twice",
+  "event": {"date": "2026-12-20"},
+  "vendors": [
+    {"vendor_id": "cat_01", "delay_days": 1, "replies": ["", "", ""]},
+    {"vendor_id": "cat_02", "delay_days": 1, "replies": ["Rs 240 per head."]},
+    {"vendor_id": "cat_03", "delay_days": 2, "replies": ["Rs 260 per head."]}
+  ],
+  "operator": {"default": "reject", "accept": []},
+  "expect": {
+    "vendor_statuses": {"cat_01": "dropped", "cat_02": "quoted", "cat_03": "quoted"},
+    "shortlist_size": 2,
+    "confirmed": true,
+    "track_flags": [],
+    "renegotiations": {}
+  }
+}
