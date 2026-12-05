@@ -36,7 +36,39 @@ Part 10 adds explainable cafe discovery, a validated sponsorship pitch, a second
 money is income (confirmed vs tentative), and a supervisor that runs both tracks for one
 operator approval. Part 11 adds the evaluation harness, streaming updates and the Streamlit
 view. Part 12 turns the public page into a day-by-day guided simulation with a visible
-mailbox, waiting room, multi-turn replies and a staged approval.
+mailbox, waiting room, multi-turn replies and a staged approval. Part 13 adds the V2
+sponsorship foundation: one event-level target, independent stall slots, offer states and
+deterministic allocation. Part 14 adds plan versions and the rejection-to-revision loop.
+
+## Sponsorship objectives (V2 foundation)
+
+`src/objective.py` keeps three things separate: the event-level revenue target, the
+number of stall slots, and each sponsor's offer. A Rs 50,000 target across three stalls is
+one objective and three slots; it is not Rs 50,000 per sponsor and it is not divided
+silently. Offers move through `interested`, `negotiating`, `tentative`, `approved` and
+`confirmed`, and only confirmed offers count toward the target. The summary always reports
+potential, tentative, approved and confirmed money, the confirmed shortfall, and how many
+slots are filled, so a full stall board with a revenue gap stays visible.
+
+The model is deterministic and offline. Optional event fields:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `sponsorship_required_stalls` | `1` | Number of independent stall slots |
+| `sponsorship_allocation_mode` | `flexible` | `equal` only when the user explicitly asks |
+| `sponsorship_per_stall_inr` | none | Required for `equal`; must multiply exactly to the target |
+| `sponsorship_slot_minimums` | `{}` | Per-slot floors, e.g. `{"slot_1": 20000}` |
+
+Money stays as whole rupees, the same unit the ledger already uses.
+
+## Rejection and revision
+
+`src/revisions.py` treats a rejection as a change request, not the end of the workflow.
+The human's reason is stored with the plan version, only the affected track is rebuilt, and
+the other track and its objective summary are preserved. A revised plan goes back to
+`awaiting_approval`; approving it invalidates the superseded version's approval, and the
+change log keeps every version, reason and change summary. `commit()` returns its
+side-effect references once, so replaying it cannot duplicate a booking or confirmation.
 
 ## Evaluation
 
