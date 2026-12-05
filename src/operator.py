@@ -24,6 +24,13 @@ from pathlib import Path
 
 from src import llm
 from src.cafes import load_cafes
+from src.counterparty import (
+    CounterpartyProfile,
+    CounterpartyState,
+    ScriptedCounterparty,
+    profile_from_cafe,
+    profile_from_vendor,
+)
 from src.discovery import rank_cafes
 from src.objective import (
     ObjectiveError,
@@ -44,6 +51,8 @@ INTENT_NAMES = (
     "discover_cafes",
     "discover_vendors",
     "contact_cafe",
+    "send_message",
+    "check_replies",
     "get_conversation",
     "schedule_meeting",
     "allocate_sponsor",
@@ -254,6 +263,7 @@ class EventContext:
     activity: list[dict] = field(default_factory=list)
     tool_calls: list[dict] = field(default_factory=list)
     conversation: list[dict] = field(default_factory=list)
+    counterparty_states: dict[str, dict] = field(default_factory=dict)
     pending: Approval | None = None
     review: PlanReview | None = None
     day: int = 0
@@ -267,6 +277,7 @@ class EventContext:
         self.activity = [copy.deepcopy(row) for row in self.activity]
         self.tool_calls = [copy.deepcopy(row) for row in self.tool_calls]
         self.conversation = [copy.deepcopy(row) for row in self.conversation]
+        self.counterparty_states = copy.deepcopy(dict(self.counterparty_states))
         if self.status not in CONTEXT_STATUSES:
             raise OperatorError(f"unknown context status {self.status!r}")
         if self.mode != MODE:
@@ -340,6 +351,7 @@ class EventContext:
             "activity": copy.deepcopy(self.activity),
             "tool_calls": copy.deepcopy(self.tool_calls),
             "conversation": copy.deepcopy(self.conversation),
+            "counterparty_states": copy.deepcopy(self.counterparty_states),
             "pending": asdict(self.pending) if self.pending else None,
             "review": _review_to_dict(self.review) if self.review else None,
             "day": self.day,
@@ -364,6 +376,7 @@ class EventContext:
             activity=data.get("activity", []),
             tool_calls=data.get("tool_calls", []),
             conversation=data.get("conversation", []),
+            counterparty_states=data.get("counterparty_states", {}),
             pending=pending,
             review=review,
             day=int(data.get("day", 0)),
@@ -629,6 +642,18 @@ def extract_advance(text: str) -> int | None:
     return value if 0 <= value <= 100 else None
 
 
+def extract_days(text: str) -> int:
+    match = re.search(r"(\d+)\s*days?\b", text)
+    if match:
+        return max(0, min(30, int(match.group(1))))
+    if any(
+        phrase in text
+        for phrase in ("next day", "advance a day", "advance the day", "wait a day", "tomorrow")
+    ):
+        return 1
+    return 0
+
+
 def find_track(text: str) -> str:
     catering = any(
         word in text for word in ("catering", "caterer", "vendor", "food", "menu")
@@ -702,6 +727,23 @@ def _reason_from(instruction: str) -> str:
     return text or "operator requested changes"
 
 
+def _message_body(instruction: str, contact_name: str = "") -> str:
+    """Strip 'tell <contact> that' so the stored message reads like a sentence."""
+    text = str(instruction or "").strip()
+    name = re.escape(contact_name) if contact_name else r"[a-z0-9&' .-]{2,40}"
+    match = re.match(
+        rf"^(?:please\s+)?"
+        rf"(?:tell|ask|message|reply\s+to|answer|write\s+to|"
+        rf"send\s+(?:a\s+message\s+)?to)\s+{name}\s*"
+        rf"(?:that|:|-)?\s*(.*)$",
+        text,
+        re.IGNORECASE,
+    )
+    if match and match.group(1).strip():
+        return match.group(1).strip()
+    return text
+
+
 def _is_approval(text: str) -> bool:
     positive = any(
         phrase in text
@@ -758,6 +800,63 @@ def rules_interpret(instruction: str, context: EventContext) -> list[Intent]:
         return [Intent("approve")]
     if _is_rejection(text):
         return [Intent("reject", {"reason": _reason_from(instruction)})]
+
+    wants_replies = any(
+        phrase in text
+        for phrase in (
+            "check replies",
+            "any replies",
+            "who replied",
+            "hear back",
+            "check messages",
+            "check the inbox",
+            "advance a day",
+            "advance the day",
+            "next day",
+            "wait for replies",
+            "process replies",
+            "run the mailbox",
+        )
+    )
+    if wants_replies:
+        return [
+            Intent(
+                "check_replies",
+                {"contact_id": contact_id, "days": extract_days(text)},
+            )
+        ]
+
+    wants_send = re.match(
+        r"^(?:please\s+)?(?:tell|ask|message|reply\s+to|answer|write\s+to)\s+",
+        text,
+    ) or re.match(r"^(?:please\s+)?send\s+(?:a\s+message\s+)?to\s+", text)
+    if wants_send:
+        contact = context.contacts.get(contact_id) if contact_id else None
+        params = {
+            "contact_id": contact_id,
+            "body": _message_body(instruction, contact.name if contact else ""),
+        }
+        if contact_id is None:
+            # The instruction names someone we do not know. Pass the name through so the
+            # handler can say so instead of silently using the only contact.
+            match = re.match(
+                r"^(?:please\s+)?(?:tell|ask|message|reply\s+to|answer|write\s+to|"
+                r"send\s+(?:a\s+message\s+)?to)\s+(.+)$",
+                text,
+            )
+            if match:
+                rest = match.group(1).strip()
+                first, _, remainder = rest.partition(" ")
+                if first in {"them", "him", "her"}:
+                    params["contact_id"] = None
+                    if remainder.strip():
+                        params["body"] = remainder.strip()
+                else:
+                    target = re.split(r"\s+that\s+|:", rest, maxsplit=1)[0].strip()
+                    if target and target not in {"the contact"}:
+                        params["contact_id"] = target
+                        params["body"] = ""
+        return [Intent("send_message", params)]
 
     wants_discover = any(
         phrase in text
@@ -913,8 +1012,8 @@ def rules_interpret(instruction: str, context: EventContext) -> list[Intent]:
             {
                 "question": (
                     "I can set a sponsorship target, find cafes or vendors, contact a "
-                    "candidate, show status, request a revision or approve a pending "
-                    "allocation. What would you like me to do?"
+                    "candidate, check replies, show status, request a revision or approve "
+                    "a pending allocation. What would you like me to do?"
                 )
             },
         )
@@ -932,6 +1031,8 @@ class OperatorAgent:
         cafes: list[dict] | None = None,
         vendors: list[dict] | None = None,
         client=None,
+        counterparties: dict[str, CounterpartyProfile] | None = None,
+        simulator=None,
     ):
         self.context = context
         self.cafes = copy.deepcopy(cafes) if cafes is not None else load_cafes()
@@ -942,6 +1043,10 @@ class OperatorAgent:
         )
         # A client is opt-in. Without it every instruction is interpreted by the rules.
         self.client = client
+        # The scripted counterparty is the offline default. Pass a simulator explicitly
+        # (for example RoutedCounterparty) to let a model play the rich personas.
+        self.counterparties = dict(counterparties or {})
+        self.simulator = simulator or ScriptedCounterparty()
 
     # ---- public surface ----------------------------------------------------------
 
@@ -1252,6 +1357,270 @@ class OperatorAgent:
             "contact": contact.summary(),
             "messages": copy.deepcopy(contact.messages),
         }
+
+    def _tool_send_message(
+        self,
+        contact_id: str | None = None,
+        body: str | None = None,
+        **_,
+    ) -> tuple[str, dict]:
+        contact = self._resolve_contact(contact_id)
+        text = str(body or "").strip()
+        if not text:
+            raise ClarificationNeeded(f"What should I tell {contact.name}?")
+        contact.add_message(
+            "agent",
+            text,
+            day=self.context.day,
+            subject=f"Message to {contact.name}",
+        )
+        if contact.status == "discovered":
+            contact.status = "contacted"
+        contact.next_action = "awaiting reply"
+        self.context.status = "sourcing"
+        return (
+            f"Stored a simulated message to {contact.name}. No real message left this machine.",
+            {"contact_id": contact.contact_id, "body": text, "simulated": True},
+        )
+
+    def _tool_check_replies(
+        self,
+        contact_id: str | None = None,
+        days: int = 0,
+        **_,
+    ) -> tuple[str, dict]:
+        days = _count(_as_int(days, "days"), "days", 0, 30)
+        if days:
+            self.context.day += days
+
+        if contact_id:
+            contacts = [self._resolve_contact(contact_id)]
+        else:
+            contacts = [
+                contact
+                for contact in self.context.contacts.values()
+                if contact.status in {"contacted", "interested", "tentative", "meeting_requested"}
+            ]
+        if not contacts:
+            raise ClarificationNeeded(
+                "No one is waiting for a reply. Contact a candidate first, or say "
+                "'next day' after someone has been contacted."
+            )
+
+        replies: list[dict] = []
+        waiting: list[dict] = []
+        for contact in contacts:
+            profile = self._profile_for(contact)
+            state = CounterpartyState.from_dict(
+                self.context.counterparty_states.get(contact.contact_id)
+            )
+            if state.phase == "closed":
+                waiting.append(
+                    {"contact_id": contact.contact_id, "reason": "the conversation is closed"}
+                )
+                continue
+            if state.next_due_day is not None and self.context.day < state.next_due_day:
+                waiting.append(
+                    {
+                        "contact_id": contact.contact_id,
+                        "reason": f"the next reply is due on day {state.next_due_day}",
+                    }
+                )
+                continue
+            if (
+                contact.messages
+                and contact.messages[-1].get("role") == "contact"
+                and state.next_due_day is None
+            ):
+                waiting.append(
+                    {
+                        "contact_id": contact.contact_id,
+                        "reason": "they are waiting for your answer",
+                    }
+                )
+                continue
+
+            state.next_due_day = None
+            reply = self.simulator.reply(profile, state, contact.messages)
+            state.absorb(reply)
+            if reply.delay_days and reply.act in {"delay", "incomplete", "no_response"}:
+                state.next_due_day = self.context.day + max(1, reply.delay_days)
+            self.context.counterparty_states[contact.contact_id] = state.to_dict()
+
+            if reply.text:
+                contact.add_message(
+                    "contact",
+                    reply.text,
+                    day=self.context.day,
+                    subject=f"{contact.name} reply",
+                )
+            self._apply_counterparty_reply(contact, profile, reply)
+            replies.append(
+                {
+                    "contact_id": contact.contact_id,
+                    "name": contact.name,
+                    "reply": reply.to_dict(),
+                }
+            )
+
+        lines = []
+        for row in replies:
+            reply = row["reply"]
+            if reply["text"]:
+                lines.append(f"- {row['name']} ({reply['act']}): {reply['text']}")
+            else:
+                lines.append(f"- {row['name']}: no reply yet.")
+            if reply["offer_inr"] is not None:
+                lines.append(
+                    f"  Recorded {_inr(reply['offer_inr'])} as tentative, not confirmed."
+                )
+            if reply["act"] == "meeting_request":
+                lines.append("  A simulated meeting is waiting for your approval.")
+        for row in waiting:
+            contact = self.context.contacts[row["contact_id"]]
+            lines.append(f"- {contact.name}: {row['reason']}.")
+
+        if replies:
+            message = "Simulated replies:\n" + "\n".join(lines)
+        else:
+            message = "No replies are due yet.\n" + "\n".join(lines)
+        if self.context.pending is not None:
+            message += f"\n\nPending approval: {self.context.pending.summary}."
+        return message, {
+            "day": self.context.day,
+            "replies": replies,
+            "waiting": waiting,
+            "simulated": True,
+        }
+
+    def _profile_for(self, contact: Contact) -> CounterpartyProfile:
+        profile = self.counterparties.get(contact.contact_id)
+        if profile is not None:
+            return profile
+        meta = dict(contact.meta or {})
+        if contact.kind == "vendor":
+            meta.setdefault("vendor_id", contact.contact_id)
+            meta.setdefault("name", contact.name)
+            profile = profile_from_vendor(meta)
+        else:
+            meta.setdefault("cafe_id", contact.contact_id)
+            meta.setdefault("name", contact.name)
+            if "budget_range" not in meta:
+                # A contact created by hand has no directory row. Use a narrow simulated
+                # range rather than inventing the event's private budget.
+                meta["budget_range"] = [5000, 20000]
+            profile = profile_from_cafe(meta)
+        self.counterparties[contact.contact_id] = profile
+        return profile
+
+    def _apply_counterparty_reply(
+        self,
+        contact: Contact,
+        profile: CounterpartyProfile,
+        reply,
+    ) -> None:
+        if reply.act in {"counteroffer", "accept"}:
+            self._record_counterparty_offer(contact, profile, reply)
+            contact.status = (
+                "tentative"
+                if "needs_internal_approval" in reply.flags
+                or profile.requires_internal_approval
+                else "interested"
+            )
+            contact.next_action = "review the offer, then allocate or approve"
+            self.context.status = "sourcing"
+            return
+
+        if reply.act == "meeting_request":
+            previous = contact.status
+            contact.status = "meeting_requested"
+            contact.next_action = "meeting awaiting approval"
+            if self.context.pending is None:
+                day = self.context.day + 1
+                self.context.pending = Approval(
+                    approval_id=f"meeting:{contact.contact_id}:{day}",
+                    kind="schedule_meeting",
+                    summary=f"propose a simulated meeting with {contact.name} on day {day}",
+                    payload={
+                        "contact_id": contact.contact_id,
+                        "preferred_day": day,
+                        "previous_status": previous,
+                        "preferences": ", ".join(reply.meeting_slots),
+                        "simulated": True,
+                    },
+                )
+                self.context.status = "awaiting_approval"
+            return
+
+        if reply.act == "reject":
+            contact.status = "declined"
+            contact.next_action = "declined"
+            return
+        if reply.act == "withdraw":
+            contact.status = "withdrawn"
+            contact.next_action = "withdrawn"
+            return
+        if reply.act in {"question", "incomplete", "info"}:
+            if contact.status == "discovered":
+                contact.status = "contacted"
+            contact.next_action = (
+                "answer their questions" if reply.questions else "continue the conversation"
+            )
+            return
+        contact.next_action = "waiting for a reply"
+
+    def _record_counterparty_offer(
+        self,
+        contact: Contact,
+        profile: CounterpartyProfile,
+        reply,
+    ):
+        if reply.offer_inr is None:
+            return None
+        plan = self.context.plan
+        plan.add_sponsor(
+            contact.contact_id,
+            contact.name,
+            category=contact.kind,
+            fit_score=contact.fit_score,
+        )
+        existing = next(
+            (
+                offer
+                for offer in plan.offers
+                if offer.sponsor_id == contact.contact_id
+                and offer.status not in {"withdrawn", "rejected", "confirmed"}
+            ),
+            None,
+        )
+        if existing is not None and existing.status in {"approved", "confirmed"}:
+            contact.offer_inr = existing.amount_inr
+            return existing
+
+        deliverables = reply.deliverables or profile.deliverables
+        conditions = tuple(reply.flags)
+        if existing is not None:
+            plan.revise_offer(
+                existing.offer_id,
+                amount_inr=reply.offer_inr,
+                status="tentative",
+                note=f"{profile.persona} (simulated)",
+            )
+            existing.deliverables = tuple(deliverables)
+            existing.conditions = conditions
+            offer = existing
+        else:
+            offer = plan.add_offer(
+                f"offer_{contact.contact_id}",
+                contact.contact_id,
+                reply.offer_inr,
+                status="tentative",
+                deliverables=deliverables,
+                conditions=conditions,
+                note=f"{profile.persona} (simulated)",
+            )
+        contact.offer_inr = reply.offer_inr
+        return offer
 
     def _tool_schedule_meeting(
         self,
@@ -1759,10 +2128,10 @@ class OperatorAgent:
     def _tool_help(self, **_):
         message = (
             "I can: set or update the sponsorship objective; discover cafes or "
-            "catering vendors; prepare simulated outreach and show a conversation; "
-            "propose a sponsor allocation or a meeting; request a plan revision; "
-            "show status; and approve or reject a pending proposal. "
-            "Nothing is sent, booked or confirmed without approval."
+            "catering vendors; prepare simulated outreach, send a follow-up and show a "
+            "conversation; check for simulated replies; propose a sponsor allocation or "
+            "a meeting; request a plan revision; show status; and approve or reject a "
+            "pending proposal. Nothing is sent, booked or confirmed without approval."
         )
         return message, {"tools": list(INTENT_NAMES)}
 
@@ -1847,11 +2216,11 @@ def _fit_reason(cafe: dict) -> str:
 
 def _coerce_params(item: dict, instruction: str) -> dict:
     params = {}
-    for key in ("contact_id", "offer_id", "slot_id", "reason", "track"):
+    for key in ("contact_id", "offer_id", "slot_id", "reason", "track", "body"):
         value = item.get(key)
         if isinstance(value, str) and value.strip():
             params[key] = value.strip()
-    for key in ("amount_inr", "stalls", "limit", "count", "max_advance_pct"):
+    for key in ("amount_inr", "stalls", "limit", "count", "max_advance_pct", "days"):
         value = item.get(key)
         if isinstance(value, bool) or value is None:
             continue
@@ -1894,6 +2263,8 @@ Allowed intents:
 - set_objective / update_objective: change the total sponsorship target or stall count.
 - discover_cafes / discover_vendors: find candidates. Discovery never contacts anyone.
 - contact_cafe: prepare simulated outreach to a contact or the top discovered cafes.
+- send_message: store a simulated follow-up message to one contact.
+- check_replies: let simulated counterparties answer, or advance the day.
 - get_conversation: read a stored thread.
 - schedule_meeting: propose a simulated meeting. It always needs approval.
 - allocate_sponsor: reserve an offer in a slot. It always needs approval.
@@ -1928,6 +2299,8 @@ INTENT_SCHEMA = {
                     "track": {"type": "string", "enum": list(TRACKS)},
                     "limit": {"type": "integer"},
                     "count": {"type": "integer"},
+                    "days": {"type": "integer"},
+                    "body": {"type": "string"},
                     "equal": {"type": "boolean"},
                     "max_advance_pct": {"type": "integer"},
                     "objective_changes": {"type": "object"},

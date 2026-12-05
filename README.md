@@ -41,7 +41,9 @@ sponsorship foundation: one event-level target, independent stall slots, offer s
 deterministic allocation. Part 14 adds plan versions and the rejection-to-revision loop.
 Part 15 adds the persistent Operator Agent: rule-based intent parsing (with optional Groq
 interpretation), a serialisable event context, an activity feed, and approval-gated
-allocation and meeting proposals.
+allocation and meeting proposals. Part 16 adds realistic simulated counterparties: private
+profiles and limits, multi-turn memory, delayed and incomplete replies, counteroffers,
+withdrawals and meeting requests, with deterministic fixtures as the offline default.
 
 ## Sponsorship objectives (V2 foundation)
 
@@ -103,6 +105,50 @@ booking or payment leaves the machine.
 `EventContext.to_dict()` / `from_dict()` and `save()` / `load()` round-trip the objective,
 offers, allocations, contacts, conversation, activity and any plan review. A restarted
 session can therefore resume with `agent.handle("Approve.")`.
+
+## Simulated counterparties
+
+`src/counterparty.py` replaces the old one-line reply scripts with a profile/state/reply
+seam. A `CounterpartyProfile` holds the public terms a counterparty will discuss and the
+private limits it never reveals (`floor_inr`, `ceiling_inr`, `max_advance_pct`). The
+organiser's budget is not a field, so it cannot leak through a prompt or a reply. For a cafe
+these are total rupees; for a caterer they are rupees per head.
+
+Five behaviours are covered by fixtures:
+
+| Persona | Behaviour |
+|---|---|
+| `cautious_cafe` | asks about footfall, visibility, electricity and furniture before money |
+| `experienced_caterer` | opens high, concedes slowly, never quotes below its floor |
+| `unreliable_vendor` | delays replies, leaves fields missing, may withdraw or go quiet |
+| `budget_vendor` | lower price with a limited menu and capacity trade-offs |
+| `noncommittal_sponsor` | interested, but the offer stays tentative pending internal approval |
+
+`ScriptedCounterparty` is deterministic and needs no key. The same profile, state and
+conversation always produce the same reply, including a seeded withdrawal for the
+unreliable persona. A profile can set `decline_round` to reject at a chosen turn, and
+`max_rounds` ends the thread with silence. `LLMCounterparty` plays the rich personas with one
+structured model call when a client is passed, then clamps every amount in code and falls
+back to the scripted reply if the model returns invalid JSON or an unknown action.
+`RoutedCounterparty` keeps the uncertain personas on the deterministic script and sends the
+rest to the model.
+
+The operator can drive the loop:
+
+```python
+agent.handle("Contact Campus Brew.")
+agent.handle("Check replies.")
+agent.handle("Tell Campus Brew electricity and furniture are included.")
+agent.handle("Check replies.")          # the cafe counteroffers inside its private range
+agent.handle("Allocate the top offer.")  # still tentative, still awaiting approval
+agent.handle("Approve.")                 # only now is revenue confirmed
+```
+
+`CounterpartyState` remembers the phase, the current offer, the meeting status and the next
+reply day. A delayed reply is due on a later simulated day; `agent.handle("Next day.")`
+advances the clock. A counteroffer is recorded as a `tentative` offer, never as confirmed
+revenue, and a meeting request creates a pending approval instead of a calendar booking.
+State is serialised with the event context, so a reload resumes the same conversation.
 
 ## Evaluation
 
