@@ -17,6 +17,7 @@ MODELS = {
     "extractor": os.getenv("EXTRACTOR_MODEL", "openai/gpt-oss-120b"),
     "drafter": os.getenv("DRAFTER_MODEL", "openai/gpt-oss-20b"),
     "negotiator": os.getenv("NEGOTIATOR_MODEL", "openai/gpt-oss-120b"),
+    "operator": os.getenv("OPERATOR_MODEL", "openai/gpt-oss-120b"),
 }
 CACHE_PATH = Path("logs/llm_cache.json")
 MAX_RETRIES = 4

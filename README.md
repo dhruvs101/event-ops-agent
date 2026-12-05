@@ -39,6 +39,9 @@ view. Part 12 turns the public page into a day-by-day guided simulation with a v
 mailbox, waiting room, multi-turn replies and a staged approval. Part 13 adds the V2
 sponsorship foundation: one event-level target, independent stall slots, offer states and
 deterministic allocation. Part 14 adds plan versions and the rejection-to-revision loop.
+Part 15 adds the persistent Operator Agent: rule-based intent parsing (with optional Groq
+interpretation), a serialisable event context, an activity feed, and approval-gated
+allocation and meeting proposals.
 
 ## Sponsorship objectives (V2 foundation)
 
@@ -69,6 +72,37 @@ the other track and its objective summary are preserved. A revised plan goes bac
 `awaiting_approval`; approving it invalidates the superseded version's approval, and the
 change log keeps every version, reason and change summary. `commit()` returns its
 side-effect references once, so replaying it cannot duplicate a booking or confirmation.
+
+## Operator Agent
+
+`src/operator.py` is the V2 conversational layer. It parses one instruction into a fixed
+list of intents, runs the matching deterministic tool, and records the action and its result
+in an activity feed. The same context survives follow-up instructions:
+
+```python
+from src.cafes import load_cafes
+from src.operator import EventContext, OperatorAgent
+
+agent = OperatorAgent(EventContext.from_event(event), cafes=load_cafes())
+agent.handle("I need Rs 50,000 in sponsorships through three stalls. Find cafes.")
+agent.handle("Find six candidates.")
+agent.handle("Show status.")
+```
+
+Offline, interpretation is keyword and regex rules, so a replay is identical. Passing a Groq
+client enables the model for intent choice only: the model returns a JSON intent list, the
+code validates every name and value, and the rules take over if the answer is invalid. Money,
+slot capacity, allocation and approval remain deterministic.
+
+Approval is enforced in the model, not just the page. `allocate_sponsor` reserves a slot and
+creates a pending approval; only a human `approve` calls `confirm`. A rejection releases the
+slot and leaves confirmed money unchanged. `schedule_meeting` proposes a simulated time and
+never books it before approval. Outreach is a stored draft labelled simulated; no message,
+booking or payment leaves the machine.
+
+`EventContext.to_dict()` / `from_dict()` and `save()` / `load()` round-trip the objective,
+offers, allocations, contacts, conversation, activity and any plan review. A restarted
+session can therefore resume with `agent.handle("Approve.")`.
 
 ## Evaluation
 

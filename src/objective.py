@@ -624,20 +624,34 @@ class SponsorshipPlan:
         """Change the target or stall count without losing offers or conversation state."""
         before = self.objective
         after = before.revised(**changes)
-        if after.required_stalls > before.required_stalls:
-            existing = {slot.slot_id for slot in self.slots}
-            for slot in make_slots(after):
-                if slot.slot_id not in existing:
-                    self.slots.append(slot)
-        elif after.required_stalls < before.required_stalls:
-            removable = [
-                slot
-                for slot in self.slots[after.required_stalls :]
-                if slot.status != "filled"
-            ]
-            if len(removable) != len(self.slots[after.required_stalls :]):
-                raise ObjectiveError("cannot remove a slot that is already filled")
-            self.slots = self.slots[: after.required_stalls]
+        existing = {slot.slot_id: slot for slot in self.slots}
+        desired = make_slots(after)
+        keep_ids = {slot.slot_id for slot in desired}
+        removed = [slot for slot in self.slots if slot.slot_id not in keep_ids]
+        blocked = {
+            allocation.slot_id
+            for allocation in self.allocations
+            if allocation.status in {"approved", "confirmed"}
+        }
+        if any(slot.status == "filled" or slot.slot_id in blocked for slot in removed):
+            raise ObjectiveError("cannot remove a slot that is reserved or filled")
+
+        revised_slots = []
+        for wanted in desired:
+            current = existing.get(wanted.slot_id)
+            if current is None:
+                revised_slots.append(wanted)
+                continue
+            # A filled slot keeps its committed floor. Every other slot follows the
+            # objective, so equal allocation cannot leave an old, lower minimum behind.
+            current.min_inr = (
+                max(current.min_inr, wanted.min_inr)
+                if current.status == "filled"
+                else wanted.min_inr
+            )
+            current.package_type = wanted.package_type
+            revised_slots.append(current)
+        self.slots = revised_slots
         self.objective = after
         self._record(
             "objective_revised",
