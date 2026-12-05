@@ -12,7 +12,9 @@ from pathlib import Path
 class Mailbox:
     def __init__(self, path: str):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(path, timeout=10)
+        # A Streamlit session keeps the mailbox across reruns, and a rerun can use a new
+        # script thread. Reads and writes are serialised by the UI, so share the connection.
+        self.conn = sqlite3.connect(path, timeout=10, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         with self.conn:
             self.conn.execute(

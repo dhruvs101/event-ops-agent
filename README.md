@@ -35,7 +35,8 @@ stored in the `Store` so a later run does not re-flag what a human already allow
 Part 10 adds explainable cafe discovery, a validated sponsorship pitch, a second thread where
 money is income (confirmed vs tentative), and a supervisor that runs both tracks for one
 operator approval. Part 11 adds the evaluation harness, streaming updates and the Streamlit
-view.
+view. Part 12 turns the public page into a day-by-day guided simulation with a visible
+mailbox, waiting room, multi-turn replies and a staged approval.
 
 ## Evaluation
 
@@ -55,12 +56,25 @@ and extractor are keyword rules, so the numbers reproduce exactly.
 
 ## UI and tracing
 
-`ui/app.py` is a thin Streamlit page over `src/dashboard.py` and `src/streaming.py`. It asks
-for the event and budget, ranks the cafes with reasons, replays every simulated message, and
-offers the one operator approval. Replay mode is the default. The sidebar has a **Live mode
-(Groq)** toggle for classification and extraction; it is disabled until `GROQ_API_KEY` is
-set. `UI_LIVE=1` makes Live the default for a new session. Vendor and cafe messages stay
-scripted in both modes.
+`ui/app.py` is the public Streamlit page. It asks for the event and budget, then runs a
+guided **day-by-day simulation**:
+
+- Discovery scores the local cafe directory and explains every component of the score.
+- The agent writes a personalised first message to three caterers and the top two cafes.
+  Day 0 is only outreach: every thread is parked in the mailbox.
+- The **Simulation clock** offers **Advance one day**, **Skip to decision**, **Approve plan**
+  and **Reject plan**. Each day reveals only the replies that are due; the waiting room shows
+  which threads are parked and which day each reply is expected.
+- Due replies wake only their own thread. A vendor that asks for details gets a follow-up;
+  a cafe that asks for the package gets the audience details.
+- Conversations are multi-turn chat threads, with classifier and rule notes underneath.
+- When every thread is settled, the run pauses once for approval. Approving books the
+  cheapest caterer, confirms held sponsorship, writes the PO and agreements, and updates
+  the ledger. Rejecting books nothing.
+
+Replay mode is the default. The sidebar has a **Live mode (Groq)** toggle for classification
+and extraction; it is disabled until `GROQ_API_KEY` is set. `UI_LIVE=1` makes Live the
+default for a new session. Vendor and cafe messages stay scripted in both modes.
 
 LangSmith tracing needs no code change: set `LANGCHAIN_TRACING_V2=true`, `LANGCHAIN_API_KEY`
 and `LANGCHAIN_PROJECT` in `.env` (see `.env.example`) before a live run.

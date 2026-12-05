@@ -42,6 +42,7 @@ from src.personas import personas_for
 from src.runner import decide, thread_config
 from src.streaming import stream_updates
 from src.supervisor import build_supervisor_graph, new_supervisor_state
+from src import guided_demo as guided
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC_PATH = ROOT / "spec" / "event.json"
@@ -58,6 +59,7 @@ KIND_LABELS = {
     "chase": "chase-up",
     "counter": "counter-offer",
     "details": "details",
+    "ack": "confirmation",
 }
 
 STATUS_LABELS = {
@@ -1152,6 +1154,787 @@ def render_activity(demo):
         st.code("\n".join(cleaned[-120:]) or "No steps recorded.", language="text")
 
 
+GUIDED_STATUS_LABELS = {
+    "not started": "not started",
+    "open": "working",
+    "waiting": "waiting for reply",
+    "waiting_first": "waiting for reply",
+    "waiting_offer": "waiting for offer",
+    "waiting_final": "waiting for final answer",
+    "waiting_ack": "waiting for confirmation",
+    "quoted": "quote received",
+    "confirmed": "confirmed",
+    "needs_approval": "held for you",
+    "needs_review": "needs review",
+    "needs_negotiation": "negotiating",
+    "held": "held for you",
+    "interested": "offer received",
+    "declined": "declined",
+    "dropped": "dropped",
+}
+
+
+def guided_status(status):
+    return GUIDED_STATUS_LABELS.get(status, (status or "unknown").replace("_", " "))
+
+
+def dispose_demo(demo):
+    if demo is None:
+        return
+    if isinstance(demo, guided.GuidedDemo):
+        demo.close()
+    else:
+        close_demo(demo)
+
+
+def initials(name):
+    parts = [part for part in str(name).replace("&", " ").split() if part]
+    return "".join(part[0].upper() for part in parts[:2]) or "?"
+
+
+def html_text(text):
+    return escape(str(text)).replace("\n", "<br>")
+
+
+def simulated_time(event):
+    """A stable, readable time inside the simulated working day."""
+    minutes = 9 * 60 + 30 + (int(event.get("seq", 0)) * 7) % 330
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def render_guided_intake(live_mode):
+    spec = load_event(str(SPEC_PATH))
+    st.markdown(
+        """
+        <div class="hero guided-hero">
+          <div class="hero-kicker">SIMULATED AGENT WORKSPACE</div>
+          <div class="hero-title">Give the agent a brief. Watch it work the phones.</div>
+          <div class="hero-text">
+            The agent searches a cafe directory, ranks the best fits, messages caterers and
+            cafes, waits for replies, writes follow-ups, compares offers, and stops once for
+            your decision. The clock is simulated, so you can step through the whole run.
+          </div>
+          <div class="hero-badges">
+            <span>Real waiting workflow</span>
+            <span>Multi-turn replies</span>
+            <span>No real messages or payments</span>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        render_step(1, "Your brief", "active")
+        + render_step(2, "Agent works", "idle")
+        + render_step(3, "Offers compared", "idle")
+        + render_step(4, "You decide", "idle"),
+        unsafe_allow_html=True,
+    )
+
+    with st.form("guided-event-plan"):
+        st.markdown("#### Your event")
+        left, right = st.columns(2)
+        with left:
+            name = st.text_input("Event name", value=spec["name"])
+            event_date = st.date_input("Date", value=dt.date.fromisoformat(spec["date"]))
+            people = st.number_input(
+                "Guests", min_value=1, max_value=5000, value=int(spec["people"]), step=5
+            )
+            area = st.selectbox("Area", AREAS, index=AREAS.index(spec.get("area", "north")))
+        with right:
+            budget = st.number_input(
+                "Total budget (Rs)",
+                min_value=1000,
+                max_value=10_000_000,
+                value=int(spec["budget_inr"]),
+                step=1000,
+            )
+            target = st.number_input(
+                "Sponsorship goal (Rs)",
+                min_value=100,
+                max_value=10_000_000,
+                value=int(spec["sponsorship_target_inr"]),
+                step=500,
+            )
+            floor = st.number_input(
+                "Minimum offer you would accept (Rs)",
+                min_value=100,
+                max_value=10_000_000,
+                value=int(spec["sponsorship_min_inr"]),
+                step=500,
+            )
+            share = st.slider(
+                "Catering share of the total budget (%)",
+                min_value=30,
+                max_value=70,
+                value=int(round(spec["budget_shares"]["catering"] * 100)),
+                step=5,
+            )
+        st.caption(
+            "The budget splits into catering, decor & goodies, and a 15% reserve. "
+            "Every quote, rule and ledger entry is calculated from these numbers."
+        )
+        submitted = st.form_submit_button("Start the simulation", type="primary")
+
+    if submitted:
+        event, errors = make_event(
+            spec,
+            name=name,
+            event_date=event_date,
+            people=people,
+            budget=budget,
+            target=target,
+            floor=floor,
+            area=area,
+            share_pct=share,
+        )
+        if errors:
+            for error in errors:
+                st.error(error)
+            return
+        demo = None
+        try:
+            with st.spinner("Ranking cafes and sending the first messages..."):
+                demo = guided.build_guided_demo(event, live=live_mode)
+        except Exception as error:  # noqa: BLE001 - show the failure instead of a traceback
+            if demo is not None:
+                demo.close()
+            st.error(f"Could not start the simulation: {error}")
+        else:
+            st.session_state.demo = demo
+            st.rerun()
+
+
+def guided_stage_state(demo, key):
+    stage = demo.stage
+    if key in {"brief", "search", "outreach"}:
+        return "done"
+    if key == "waiting":
+        return "active" if stage == "waiting" else "done"
+    if key == "offers":
+        if stage == "waiting":
+            return "active" if demo.day >= 1 else "idle"
+        return "done" if stage in {"decision", "done"} else "idle"
+    if key == "decision":
+        if stage == "decision":
+            return "active"
+        if demo.status == "approved":
+            return "done"
+        if demo.status == "rejected":
+            return "bad"
+        return "idle"
+    if key == "booked":
+        return "done" if demo.status == "approved" else ("bad" if demo.status == "rejected" else "idle")
+    return "idle"
+
+
+def render_guided_rail(demo):
+    stages = [
+        ("brief", "Brief"),
+        ("search", "Discovery"),
+        ("outreach", "Outreach"),
+        ("waiting", "Waiting"),
+        ("offers", "Offers"),
+        ("decision", "Decision"),
+        ("booked", "Booked"),
+    ]
+    parts = []
+    for index, (key, label) in enumerate(stages, 1):
+        state = guided_stage_state(demo, key)
+        mark = {"done": "OK", "active": str(index), "bad": "!", "idle": str(index)}[state]
+        parts.append(
+            f'<div class="rail-step {state}"><div class="rail-dot">{mark}</div>'
+            f'<div class="rail-label">{escape(label)}</div></div>'
+        )
+        if index < len(stages):
+            line = "done" if state == "done" else "idle"
+            parts.append(f'<div class="rail-line {line}"></div>')
+    st.markdown('<div class="rail">' + "".join(parts) + "</div>", unsafe_allow_html=True)
+
+
+def render_guided_header(demo):
+    if demo.status == "approved":
+        state, label = "done", "Approved and booked"
+    elif demo.status == "rejected":
+        state, label = "bad", "Plan rejected"
+    elif demo.stage == "decision":
+        state, label = "active", "Paused for your decision"
+    else:
+        state, label = "active", "Agent is working"
+    mode = "Live classifier (Groq)" if demo.live else "Replay (deterministic)"
+    st.markdown(
+        f"""
+        <div class="statusline {state}">
+          <span class="dot"></span><b>{escape(label)}</b>
+          <span class="muted">| {escape(demo.event['name'])} | Day {demo.day} | {mode}</span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    render_guided_rail(demo)
+
+
+def render_guided_summary(demo):
+    event = demo.event
+    columns = st.columns(6)
+    columns[0].metric("Guests", f"{event['people']:,}")
+    columns[1].metric("Date", event["date"])
+    columns[2].metric("Total budget", rupees(event["budget_inr"]))
+    columns[3].metric("Catering budget", rupees(track_budget(event, "catering")))
+    columns[4].metric("Sponsorship goal", rupees(event["sponsorship_target_inr"]))
+    columns[5].metric("Minimum offer", rupees(event["sponsorship_min_inr"]))
+    st.caption(
+        f"Area: {event['area']} | package: "
+        f"{event.get('sponsorship_package', 'logo on the posters')} | "
+        f"day {demo.day} of the simulated clock"
+    )
+
+
+def render_guided_controls(demo):
+    st.markdown("#### Simulation clock")
+    st.caption(
+        "Each click moves the simulated day forward. Replies are queued in the mailbox and "
+        "only the threads with mail due today wake up. Nothing happens in real time."
+    )
+    controls = st.columns([1, 1.25, 1.25, 1.4])
+    controls[0].metric("Day", demo.day)
+    if demo.stage == "waiting":
+        if controls[1].button("Advance one day", type="primary", key="advance-day"):
+            demo.advance(1)
+            st.rerun()
+        if controls[2].button("Skip to decision", key="skip-decision"):
+            demo.advance_to_decision()
+            st.rerun()
+        controls[3].info(
+            "Watch the waiting room. A vendor with no quote yet is parked, not finished."
+        )
+    elif demo.stage == "decision":
+        controls[1].success("Clock paused")
+        controls[2].caption("Every thread is settled. The next step is yours.")
+    elif demo.status == "approved":
+        controls[1].success("Booked")
+        controls[2].caption("The ledger and documents are updated below.")
+    elif demo.status == "rejected":
+        controls[1].warning("Rejected")
+        controls[2].caption("No caterer was booked.")
+    else:
+        controls[1].caption("The run is complete.")
+
+
+def render_guided_waiting_room(demo):
+    rows = demo.vendor_rows() + demo.cafe_rows()
+    waiting = [row for row in rows if row.get("waiting")]
+    st.markdown("#### Waiting room")
+    st.caption(
+        f"Day {demo.day}. The mailbox holds replies for future days. "
+        f"{len(waiting)} thread(s) are parked right now."
+    )
+    for row in rows:
+        status = row.get("status")
+        readable = guided_status(status)
+        if row.get("waiting"):
+            due = row.get("due")
+            detail = f"reply due day {due}" if due is not None else "waiting for a reply"
+            state = "waiting"
+            icon = "..."
+        elif status in {"quoted", "confirmed"}:
+            detail = "done"
+            state = "done"
+            icon = "OK"
+        elif status in {"needs_approval", "held"}:
+            detail = "held for your decision"
+            state = "held"
+            icon = "!"
+        else:
+            detail = readable
+            state = "idle"
+            icon = "-"
+        track = "Cafe" if row["track"] == "sponsorship" else "Caterer"
+        unread = demo.unread(row["thread_id"])
+        badge = f'<span class="chat-badge">{unread} new</span>' if unread else ""
+        st.markdown(
+            f"""
+            <div class="waiting-row {state}">
+              <div class="waiting-avatar">{escape(initials(row['name']))}</div>
+              <div class="waiting-copy">
+                <div class="waiting-name">{escape(row['name'])} {badge}</div>
+                <div class="waiting-meta">{track} | {escape(readable)}</div>
+              </div>
+              <div class="waiting-due">{escape(detail)}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+def render_guided_activity(demo):
+    st.markdown("#### Agent activity")
+    st.caption("The real steps the agent took, in the order the run produced them.")
+    shown = demo.actions[-9:]
+    for action in reversed(shown):
+        st.markdown(
+            f"""
+            <div class="feed-item">
+              <div class="feed-day">Day {action['day']}</div>
+              <div class="feed-text">{html_text(action['text'])}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+def render_guided_bubbles(events, name):
+    parts = []
+    for event in events:
+        side = "agent" if event["role"] == "agent" else "vendor"
+        who = "Event agent" if side == "agent" else name
+        kind = KIND_LABELS.get(event.get("kind", ""), "")
+        if side == "agent" and kind:
+            who = f"{who} | {kind}"
+        note = (
+            f'<div class="bubble-note">{escape(event["note"])}</div>'
+            if event.get("note")
+            else ""
+        )
+        parts.append(
+            f'<div class="chat {side}"><div class="bubble-wrap">'
+            f'<div class="who">{escape(who)} '
+            f'<span class="day-tag">Day {event["day"]} | {simulated_time(event)}</span></div>'
+            f'<div class="bubble">{html_text(event["body"])}</div>{note}'
+            f"</div></div>"
+        )
+    return '<div class="chatwrap">' + "".join(parts) + "</div>"
+
+
+def guided_thread_notes(demo, thread_id):
+    if thread_id.startswith("cafe_"):
+        # Cafe classification notes already sit under the matching bubble.
+        return []
+    return thread_notes(demo.thread_logs.get(thread_id, []), thread_id)
+
+
+def render_guided_thread(demo, row):
+    thread_id = row["thread_id"]
+    events = demo.transcript.for_thread(thread_id, up_to_day=demo.day)
+    if not events:
+        return
+    with st.container(border=True):
+        unread = demo.unread(thread_id)
+        badge = f'<span class="chat-badge">{unread} new today</span>' if unread else ""
+        st.markdown(
+            f"""
+            <div class="thread-head">
+              <div class="thread-avatar">{escape(initials(row['name']))}</div>
+              <div>
+                <div class="thread-name">{escape(row['name'])} {badge}</div>
+                <div class="thread-meta">{escape(guided_status(row.get('status')))}</div>
+              </div>
+              <div class="thread-day">Day {demo.day}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.markdown(render_guided_bubbles(events, row["name"]), unsafe_allow_html=True)
+        if row.get("waiting"):
+            due = row.get("due")
+            due_text = f"reply due day {due}" if due is not None else "waiting for a reply"
+            st.markdown(
+                f"""
+                <div class="typing-row"><span class="typing-dot"></span>
+                <span>{escape(row['name'])} is quiet. {escape(due_text)}.</span></div>
+                """,
+                unsafe_allow_html=True,
+            )
+        notes = guided_thread_notes(demo, thread_id)
+        if notes:
+            chips = "".join(
+                f'<span class="chip note">{escape(note)}</span>' for note in notes[-6:]
+            )
+            st.markdown(f'<div class="chips notes">{chips}</div>', unsafe_allow_html=True)
+
+
+def render_guided_conversations(demo):
+    st.markdown("#### The conversations")
+    st.caption(
+        "These are the simulated messages that have happened by the current day. "
+        "Blue bubbles are the agent; white bubbles are the vendor or cafe. "
+        "The chips are what the classifier and the rules understood. "
+        "Open the Sponsorship tab to watch the cafe threads."
+    )
+    vendor_rows = demo.vendor_rows()
+    cafe_rows = demo.cafe_rows()
+    tab_catering, tab_sponsorship = st.tabs(
+        [f"Catering | {len(vendor_rows)} threads", f"Sponsorship | {len(cafe_rows)} threads"]
+    )
+    with tab_catering:
+        for row in vendor_rows:
+            render_guided_thread(demo, row)
+    with tab_sponsorship:
+        for row in cafe_rows:
+            render_guided_thread(demo, row)
+
+
+def render_guided_decision(demo):
+    board = demo.board()
+    pending = board.get("pending")
+    if not pending:
+        return
+    catering = pending.get("catering") or []
+    sponsors = pending.get("sponsorship") or []
+    cheapest = catering[0] if catering else None
+    held = [sponsor for sponsor in sponsors if sponsor.get("status") == "needs_approval"]
+    confirmed = [sponsor for sponsor in sponsors if sponsor.get("status") == "confirmed"]
+    people = demo.event["people"]
+    total = cheapest["price_per_head"] * people if cheapest else 0
+    advance_pct = (cheapest.get("advance_pct") or 0) if cheapest else 0
+    advance = total * advance_pct // 100
+
+    st.markdown(
+        f"""
+        <div class="decision-card">
+          <div class="decision-kicker">DAY {demo.day} | ONE DECISION | WORKFLOW PAUSED</div>
+          <div class="decision-title">Approve the plan?</div>
+          <div class="decision-text">
+            The agent has finished every thread. Nothing is booked until you decide here.
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    columns = st.columns(3)
+    if cheapest:
+        columns[0].metric(
+            "Catering", guided.VENDOR_NAMES.get(cheapest["vendor_id"], cheapest["vendor_id"]),
+            f"{rupees(total)} total",
+        )
+    else:
+        columns[0].metric("Catering", "No clean quote", "cannot book")
+    columns[1].metric(
+        "Confirmed sponsorship",
+        rupees(sum((sponsor.get("committed_inr") or 0) for sponsor in confirmed)),
+        f"{len(confirmed)} cafe(s)",
+    )
+    columns[2].metric(
+        "Held offer",
+        rupees(sum((sponsor.get("offer_inr") or 0) for sponsor in held)),
+        "needs your approval" if held else "none",
+    )
+
+    if cheapest:
+        approve_line = (
+            f"Book <b>{escape(guided.VENDOR_NAMES.get(cheapest['vendor_id'], cheapest['vendor_id']))}</b> "
+            f"at {rupees(cheapest['price_per_head'])}/head: <b>{rupees(total)}</b> total, "
+            f"<b>{rupees(advance)}</b> advance ({advance_pct}%), "
+            f"<b>{rupees(total - advance)}</b> due later."
+        )
+    else:
+        approve_line = "There is no clean catering quote to book."
+    if held:
+        approve_line += " Also confirm " + ", ".join(
+            f"<b>{escape(sponsor.get('cafe_name', sponsor['cafe_id']))}</b>'s "
+            f"{rupees(sponsor.get('offer_inr'))} held offer."
+            for sponsor in held
+        )
+    reject_line = (
+        "Reject: no caterer is booked. "
+        + ("The held offer stays unconfirmed. " if held else "")
+        + "Confirmed sponsorship already in the ledger remains confirmed."
+    )
+    st.markdown(
+        f"""
+        <div class="consequence">
+          <div><span class="yes">Approve</span> {approve_line}</div>
+          <div style="margin-top:0.45rem"><span class="no">Reject</span> {reject_line}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    left, right = st.columns([1, 1])
+    if left.button("Approve plan", type="primary", key="guided-approve"):
+        try:
+            with st.spinner("Booking the caterer and writing the documents..."):
+                demo.decide("approve")
+        except Exception as error:  # noqa: BLE001
+            st.error(f"Could not approve: {error}")
+        else:
+            st.rerun()
+    if right.button("Reject plan", key="guided-reject"):
+        try:
+            with st.spinner("Closing the plan..."):
+                demo.decide("reject")
+        except Exception as error:  # noqa: BLE001
+            st.error(f"Could not reject: {error}")
+        else:
+            st.rerun()
+
+
+def render_guided_outcome(demo):
+    if demo.status == "approved":
+        st.success("Approved. The plan is booked.")
+        booking = demo.booking
+        if demo.booking_error:
+            st.error(f"The plan was approved, but booking failed: {demo.booking_error}")
+        if booking:
+            po = booking["po"]
+            columns = st.columns(4)
+            columns[0].metric(
+                "Caterer", guided.VENDOR_NAMES.get(booking["vendor_id"], booking["vendor_id"])
+            )
+            columns[1].metric("Order total", rupees(po["total"]))
+            columns[2].metric("Advance", rupees(po["advance_amount"]))
+            columns[3].metric("Balance due", rupees(po["balance_due"]))
+            st.caption(
+                f"Purchase order {po['po_number']} was written. Everything is simulated; "
+                "no order, message or payment was sent."
+            )
+        elif not demo.booking_error:
+            st.warning("No clean catering quote was available, so no caterer was booked.")
+    elif demo.status == "rejected":
+        st.warning(
+            "Plan rejected. No caterer was booked; the held sponsor offer stays unconfirmed."
+        )
+    else:
+        return
+
+    board = demo.board()
+    sponsors = board.get("shortlists", {}).get("sponsorship", [])
+    if sponsors:
+        st.markdown("**Sponsorship after the decision**")
+        for sponsor in sponsors:
+            name = sponsor.get("cafe_name", sponsor["cafe_id"])
+            amount = sponsor.get("committed_inr") or sponsor.get("offer_inr")
+            st.markdown(
+                f"- **{escape(name)}** | {guided_status(sponsor.get('status'))} | "
+                f"{rupees(amount)}"
+            )
+
+
+def render_guided_ranking(demo):
+    board = demo.board()
+    sponsor_by_id = {
+        sponsor["cafe_id"]: sponsor
+        for sponsor in board.get("shortlists", {}).get("sponsorship", [])
+    }
+    approached = {cafe["cafe_id"] for cafe in demo.cafes}
+
+    st.markdown("#### How the cafes were ranked")
+    st.caption(
+        f"Scored all {demo.directory_count} cafes in the directory on shared interests, "
+        "area, past sponsorship, budget fit and footfall. A cafe whose range cannot reach "
+        "your goal sorts after every cafe that can."
+    )
+    columns = st.columns(2)
+    for position, cafe in enumerate(demo.ranking, 1):
+        sponsor = sponsor_by_id.get(cafe["cafe_id"], {})
+        chips = []
+        if cafe["cafe_id"] in approached:
+            chips.append('<span class="chip blue">approached</span>')
+        else:
+            chips.append('<span class="chip grey">not approached</span>')
+        if sponsor.get("status"):
+            chips.append(f'<span class="chip">{escape(guided_status(sponsor["status"]))}</span>')
+        if not cafe["reaches_target"]:
+            chips.append('<span class="chip amber">under target range</span>')
+        components = cafe["components"]
+        bars = []
+        for label, value, maximum in [
+            ("interests", components["interest"], 12),
+            ("area", components["area"], 6),
+            ("past sponsor", components["past_sponsor"], 5),
+            ("budget fit", components["budget"], 8),
+            ("footfall", components["reach"], 10),
+        ]:
+            percent = round(100 * value / maximum) if maximum else 0
+            bars.append(
+                f'<div class="comp-row"><span>{label}</span>'
+                f'<div class="mini"><div style="width:{percent}%"></div></div>'
+                f"<span>{value}</span></div>"
+            )
+        low, high = cafe["budget_range"]
+        with columns[(position - 1) % 2]:
+            st.markdown(
+                f"""
+                <div class="card rank-card">
+                  <div class="rank-head">
+                    <span class="rank-no">{position}</span>
+                    <span class="rank-name">{escape(cafe['name'])}</span>
+                    <span class="score">{cafe['score']} pts</span>
+                  </div>
+                  <div class="muted">{escape(cafe['area'])} | footfall {cafe['footfall']:,}
+                    | range {rupees(low)}-{rupees(high)}</div>
+                  <div class="chips">{''.join(chips)}</div>
+                  {''.join(bars)}
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+    st.markdown("#### Caterers contacted")
+    vendor_columns = st.columns(3)
+    for column, row in zip(vendor_columns, demo.vendor_rows()):
+        price = row.get("price_per_head")
+        detail = f"{rupees(price)}/head" if price else "waiting for a quote"
+        if row.get("advance_pct") is not None and price:
+            detail += f" | {row['advance_pct']}% advance"
+        column.markdown(
+            f"""
+            <div class="card small-card">
+              <b>{escape(row['name'])}</b>
+              <div class="muted">{detail}</div>
+              <div class="chip">{escape(guided_status(row.get('status')))}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+def render_guided_money(demo):
+    ledger = ledger_board(demo.ledger, demo.event)
+    entries = ledger["entries"]
+    confirmed = {
+        entry["note"] for entry in entries if entry["kind"] == "sponsorship_confirmed"
+    }
+    money_in = [
+        (
+            "Starting budget",
+            ledger["balance"] - ledger["sponsorship_income"] + ledger["committed"],
+        )
+    ]
+    for entry in entries:
+        if entry["kind"] == "sponsorship_confirmed":
+            name = demo.cafe_names.get(entry["note"], entry["note"])
+            money_in.append((f"Sponsorship | {name}", entry["amount"]))
+    money_out = []
+    for entry in entries:
+        if entry["kind"] == "commitment":
+            name = guided.VENDOR_NAMES.get(entry["note"], entry["note"])
+            money_out.append((f"Catering | {name}", entry["amount"]))
+
+    total_in = sum(amount for _, amount in money_in)
+    total_out = sum(amount for _, amount in money_out)
+    st.markdown("#### Money")
+    top = st.columns(3)
+    top[0].metric("Money in", rupees(total_in))
+    top[1].metric("Catering committed", rupees(total_out))
+    top[2].metric("Available", rupees(ledger["balance"]))
+
+    st.markdown("**Where it came from**")
+    for label, amount in money_in:
+        st.markdown(
+            budget_bar(label, amount, max(total_in, 1), "#2f6db3"), unsafe_allow_html=True
+        )
+    st.markdown("**Where it went**")
+    if money_out:
+        for label, amount in money_out:
+            st.markdown(
+                budget_bar(label, amount, max(total_in, 1), "#d9822b"),
+                unsafe_allow_html=True,
+            )
+    else:
+        st.caption("Nothing committed yet.")
+
+    catering_budget = track_budget(demo.event, "catering")
+    committed = demo.ledger.committed("catering")
+    st.markdown(
+        f"**Catering track:** {rupees(committed)} committed of {rupees(catering_budget)}"
+    )
+    st.progress(
+        min(1.0, committed / catering_budget) if catering_budget else 0.0,
+        text=f"{rupees(max(0, catering_budget - committed))} left in the catering budget",
+    )
+    if ledger["tentative"]:
+        if any(
+            entry["kind"] == "sponsorship_tentative" and entry["note"] in confirmed
+            for entry in entries
+        ):
+            st.caption(
+                f"{rupees(ledger['tentative'])} was tentative earlier. It is counted only "
+                "once, after your approval turned it into confirmed income."
+            )
+        else:
+            st.caption(
+                f"{rupees(ledger['tentative'])} is a tentative promise. It is tracked but "
+                "never spendable."
+            )
+
+    with st.expander("Ledger entries (plain arithmetic)"):
+        for entry in entries:
+            st.markdown(
+                f"- `{entry['kind']}` | `{entry['track'] or 'general'}` | "
+                f"{rupees(entry['amount'])} | {escape(entry['note'])}"
+            )
+
+
+def render_guided_documents(demo):
+    folder = demo.output_dir
+    pos = sorted(folder.glob("purchase_orders/*.md"))
+    agreements = sorted(folder.glob("agreements/*.md"))
+    if not pos and not agreements:
+        return
+    st.markdown("#### Simulated documents")
+    st.caption(
+        "Plain Markdown files written to this run's temporary folder. They are not legal "
+        "agreements and no payment was made."
+    )
+    columns = st.columns(2)
+    with columns[0]:
+        st.markdown("**Purchase order**")
+        if pos:
+            for path in pos:
+                st.code(path.read_text(encoding="utf-8"))
+                st.download_button(
+                    "Download PO",
+                    data=path.read_bytes(),
+                    file_name=path.name,
+                    mime="text/markdown",
+                    key=f"guided-download-{path.name}",
+                )
+        else:
+            st.caption("No purchase order yet.")
+    with columns[1]:
+        st.markdown("**Sponsorship agreements**")
+        if agreements:
+            for path in agreements:
+                with st.expander(path.name):
+                    st.code(path.read_text(encoding="utf-8"))
+        else:
+            st.caption("No agreement yet.")
+
+
+def render_guided_raw(demo):
+    with st.expander("Raw activity log (for debugging)"):
+        lines = [f"day {action['day']}: {action['text']}" for action in demo.actions]
+        st.code("\n".join(lines[-140:]) or "No steps recorded.", language="text")
+
+
+def render_guided_page(demo):
+    board = demo.board()
+    render_guided_header(demo)
+    render_guided_summary(demo)
+    render_guided_controls(demo)
+    if board.get("pending"):
+        render_guided_decision(demo)
+    else:
+        render_guided_outcome(demo)
+
+    left, right = st.columns([1.7, 1])
+    with left:
+        render_guided_conversations(demo)
+    with right:
+        render_guided_waiting_room(demo)
+        render_guided_activity(demo)
+
+    render_guided_ranking(demo)
+    render_guided_money(demo)
+    render_guided_documents(demo)
+    render_guided_raw(demo)
+    st.divider()
+    if demo.stage == "done" and st.button("Plan another event", key="guided-restart-bottom"):
+        dispose_demo(demo)
+        st.session_state.demo = None
+        st.rerun()
+
+
 def show():
     st.set_page_config(
         page_title="Event-ops agent",
@@ -1179,11 +1962,6 @@ def show():
                 "still simulated. Needs GROQ_API_KEY."
             ),
         )
-        animate = st.toggle(
-            "Play conversations step by step",
-            value=True,
-            help="Adds a short delay between simulated messages on the first render.",
-        )
         if not has_key:
             st.caption("Live mode is off: add `GROQ_API_KEY` to Streamlit secrets.")
         st.caption("Mode changes apply when you start a new plan.")
@@ -1207,37 +1985,28 @@ def show():
                 """
             )
         st.divider()
-        st.caption("EVENT-OPS · simulated end to end")
+        st.markdown("**Demo controls**")
+        st.caption(
+            "Advance one simulated day at a time. The waiting room shows which replies "
+            "are due and which threads are parked."
+        )
         if st.session_state.demo is not None and st.button("Start over"):
-            close_demo(st.session_state.demo)
+            dispose_demo(st.session_state.demo)
             st.session_state.demo = None
             st.rerun()
+        st.divider()
+        st.caption("EVENT-OPS · simulated end to end")
 
     if st.session_state.demo is None:
-        render_intake(live_mode)
+        render_guided_intake(live_mode)
         return
 
     demo = st.session_state.demo
-    board = supervisor_board(demo["graph"], demo["config"])
-
-    render_header(demo, board)
-    render_event_summary(demo)
-    if board.get("pending"):
-        render_decision(demo, board)
+    if isinstance(demo, guided.GuidedDemo):
+        render_guided_page(demo)
     else:
-        render_outcome(demo, board)
-    render_steps(demo, board)
-    render_pipeline(demo, board)
-    st.markdown("#### What happened")
-    render_story(demo, board)
-    render_ranking(demo, board)
-    render_conversations(demo, animate)
-    render_money(demo, board)
-    render_documents(demo)
-    render_activity(demo)
-    st.divider()
-    if st.button("Plan another event", key="restart-bottom"):
-        close_demo(demo)
+        # Compatibility with an old session from before the guided demo existed.
+        dispose_demo(demo)
         st.session_state.demo = None
         st.rerun()
 
@@ -1333,9 +2102,73 @@ def inject_css():
         .money-fill {height: 100%; border-radius: 99px;}
         .money-value {text-align: right; font-variant-numeric: tabular-nums;
           font-weight: 650; color: #1b2430;}
+        .guided-hero {position: relative; overflow: hidden;}
+        .guided-hero:after {content: ""; position: absolute; right: -80px; top: -90px;
+          width: 280px; height: 280px; border-radius: 50%;
+          background: radial-gradient(circle, rgba(47,109,179,0.18), rgba(47,109,179,0));}
+        .hero-badges {display: flex; flex-wrap: wrap; gap: 7px; margin-top: 14px;}
+        .hero-badges span {background: #ffffff; border: 1px solid #d9e5f5; color: #35506f;
+          border-radius: 99px; padding: 3px 10px; font-size: 0.72rem; font-weight: 650;}
+        .rail {display: flex; align-items: flex-start; gap: 4px; margin: 6px 0 18px;
+          padding: 12px 14px; background: #f7faff; border: 1px solid #e2e9f3;
+          border-radius: 14px; overflow-x: auto;}
+        .rail-step {display: flex; flex-direction: column; align-items: center; gap: 5px;
+          min-width: 70px;}
+        .rail-dot {width: 26px; height: 26px; border-radius: 99px; display: grid;
+          place-items: center; background: #e8eef7; color: #718198; font-size: 0.68rem;
+          font-weight: 800; border: 2px solid #dfe7f1;}
+        .rail-step.done .rail-dot {background: #dff2e6; color: #21794b; border-color: #bfe3cc;}
+        .rail-step.active .rail-dot {background: #d99a00; color: #ffffff; border-color: #d99a00;
+          box-shadow: 0 0 0 4px rgba(217,154,0,0.14);}
+        .rail-step.bad .rail-dot {background: #fde8e8; color: #c0392b; border-color: #efc3c3;}
+        .rail-label {font-size: 0.67rem; color: #718198; font-weight: 650; text-align: center;}
+        .rail-step.done .rail-label, .rail-step.active .rail-label {color: #1b2430;}
+        .rail-line {height: 2px; flex: 1; min-width: 14px; background: #e2e9f3;
+          margin-top: 13px; border-radius: 2px;}
+        .rail-line.done {background: #a9d8bb;}
+        .waiting-row {display: flex; align-items: center; gap: 9px; padding: 9px 10px;
+          border: 1px solid #e5ebf4; border-radius: 11px; margin-bottom: 7px;
+          background: #ffffff;}
+        .waiting-row.waiting {background: #fffdf4; border-color: #f0e2b4;}
+        .waiting-row.done {background: #f4fbf6; border-color: #cfe8d8;}
+        .waiting-row.held {background: #fff7e8; border-color: #efd7a4;}
+        .waiting-avatar, .thread-avatar {width: 30px; height: 30px; border-radius: 9px;
+          display: grid; place-items: center; background: #dce9ff; color: #245ca0;
+          font-size: 0.66rem; font-weight: 800; flex: 0 0 auto;}
+        .waiting-copy {min-width: 0; flex: 1;}
+        .waiting-name {font-size: 0.78rem; font-weight: 700; color: #1b2430;
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis;}
+        .waiting-meta {font-size: 0.67rem; color: #718198;}
+        .waiting-due {font-size: 0.65rem; color: #6b7a90; text-align: right;
+          max-width: 105px; line-height: 1.25;}
+        .chat-badge {display: inline-block; background: #e4efff; color: #245ca0;
+          border-radius: 99px; padding: 1px 6px; font-size: 0.6rem; font-weight: 750;
+          margin-left: 4px; vertical-align: middle;}
+        .thread-head {display: flex; align-items: center; gap: 9px; padding-bottom: 7px;
+          border-bottom: 1px solid #edf1f7; margin-bottom: 8px;}
+        .thread-name {font-size: 0.9rem; font-weight: 750; color: #1b2430;}
+        .thread-meta {font-size: 0.68rem; color: #718198;}
+        .thread-day {margin-left: auto; font-size: 0.67rem; color: #7a8ca3;
+          background: #f2f6fb; border-radius: 99px; padding: 2px 8px;}
+        .day-tag {font-size: 0.58rem; color: #9aa9bc; font-weight: 500;}
+        .bubble-note {font-size: 0.65rem; color: #6b7a90; margin-top: 3px;
+          background: #f6f9fd; border: 1px solid #e5edf7; border-radius: 7px;
+          padding: 2px 6px; display: inline-block;}
+        .typing-row {display: flex; align-items: center; gap: 7px; color: #8291a6;
+          font-size: 0.69rem; margin: 8px 0 4px;}
+        .typing-dot {width: 7px; height: 7px; border-radius: 99px; background: #d99a00;
+          animation: pulse 1.4s infinite;}
+        @keyframes pulse {0%,100% {opacity: 0.35; transform: scale(0.85);}
+          50% {opacity: 1; transform: scale(1.15);}}
+        .feed-item {display: grid; grid-template-columns: 48px 1fr; gap: 8px;
+          padding: 7px 0; border-bottom: 1px dashed #e7edf5;}
+        .feed-day {font-size: 0.62rem; color: #2f6db3; font-weight: 750; padding-top: 2px;}
+        .feed-text {font-size: 0.73rem; color: #40536c; line-height: 1.35;}
         @media (max-width: 760px) {
           .money-row {grid-template-columns: 120px 1fr 80px;}
           .hero-title {font-size: 1.5rem;}
+          .rail-line {display: none;}
+          .rail-step {min-width: 62px;}
         }
         </style>
         """,

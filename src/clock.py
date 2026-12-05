@@ -10,7 +10,10 @@ from pathlib import Path
 class Clock:
     def __init__(self, path: str):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(path, timeout=10)
+        # Streamlit can run the next rerun on a different script thread while the same
+        # session keeps this object. The UI serialises calls, so sharing the connection is
+        # safe; without this flag a day-advance would fail on the second rerun.
+        self.conn = sqlite3.connect(path, timeout=10, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         with self.conn:
             self.conn.execute(

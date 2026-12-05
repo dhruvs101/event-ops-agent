@@ -103,6 +103,7 @@ def build_graph(
     event_name="event",
     delay_for=None,
     drafter=None,
+    contact_drafter=None,
     negotiator=None,
     rulings=None,
     on_ruling=None,
@@ -383,12 +384,16 @@ def build_graph(
             vendor_id = state["vendor_id"]
             count = state[count_key] + 1
             round_no = state["round_no"] + 1
+            if contact_drafter is not None:
+                body = contact_drafter(event, vendor_id, kind, round_no)
+            else:
+                body = _contact_body(kind, round_no, event)
             conversation = state["conversation"] + [
                 {
                     "role": "agent",
                     "kind": kind,
                     "round": round_no,
-                    "body": _contact_body(kind, round_no, event),
+                    "body": body,
                 }
             ]
             if hasattr(vendor, "send"):
