@@ -44,6 +44,9 @@ interpretation), a serialisable event context, an activity feed, and approval-ga
 allocation and meeting proposals. Part 16 adds realistic simulated counterparties: private
 profiles and limits, multi-turn memory, delayed and incomplete replies, counteroffers,
 withdrawals and meeting requests, with deterministic fixtures as the offline default.
+Part 17 adds the V2 agent workspace: a persistent operator chat beside contacts, live
+activity, plan review, finance and meetings, with streamed tool and state events. The
+guided demo remains the default page.
 
 ## Sponsorship objectives (V2 foundation)
 
@@ -190,6 +193,41 @@ default for a new session. Vendor and cafe messages stay scripted in both modes.
 
 LangSmith tracing needs no code change: set `LANGCHAIN_TRACING_V2=true`, `LANGCHAIN_API_KEY`
 and `LANGCHAIN_PROJECT` in `.env` (see `.env.example`) before a live run.
+
+## Agent workspace and streamed events
+
+The sidebar switches between **Guided demo** and **Agent workspace**. The workspace keeps one
+persistent `OperatorAgent` in the session, so follow-up instructions build on the same event
+state instead of restarting the run.
+
+- **Agent** is the primary surface: a chat with the operator, quick actions and a short
+  **Run the Campus Fest walkthrough** button. The right rail shows the objective and the
+  latest activity.
+- **Contacts** keeps one thread per cafe or vendor, with inbound and outbound simulated
+  messages, offer state, next action and a private simulator note.
+- **Activity** is the observable execution feed: tools requested and completed, messages,
+  waiting states, constraint changes, approvals, plan revisions and ledger changes. Each row
+  is also expandable to the safe input and result summary. Private chain-of-thought is never
+  shown.
+- **Plans & approvals** shows the pending approval with its payload, approve and
+  request-changes controls, editable target and stall count, and the plan version history.
+- **Finance** separates target, potential, tentative, approved and confirmed money, then
+  shows the shortfall, stall occupancy, offers and allocations. Only confirmed money reduces
+  the shortfall.
+- **Meetings** shows proposed, confirmed and declined simulated meetings and any requested
+  slots. No calendar is touched.
+
+`OperatorAgent.handle(..., on_event=callback)` emits small, JSON-safe dictionaries as the
+work runs: `task_started`, `node_started`, `tool_requested`, `tool_completed`,
+`message_sent`, `message_received`, `counterparty_waiting`, `constraint_updated`,
+`approval_requested`, `plan_revised`, `ledger_updated`, `meeting_proposed`,
+`meeting_confirmed` and `task_completed`. The Streamlit workspace writes them into a live
+status container instead of waiting for the final reply. The persisted `activity` and
+`tool_calls` lists remain the durable feed after a rerun.
+
+Replay remains the default. The **Live mode (Groq)** toggle only changes interpretation; the
+workspace still uses the deterministic `ScriptedCounterparty` unless a simulator is passed in
+code.
 
 ## Deploy on Streamlit Community Cloud
 

@@ -43,6 +43,7 @@ from src.runner import decide, thread_config
 from src.streaming import stream_updates
 from src.supervisor import build_supervisor_graph, new_supervisor_state
 from src import guided_demo as guided
+from ui import workspace as workspace_ui
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC_PATH = ROOT / "spec" / "event.json"
@@ -1949,10 +1950,21 @@ def show():
 
     if "demo" not in st.session_state:
         st.session_state.demo = None
+    if "ws_agent" not in st.session_state:
+        st.session_state.ws_agent = None
 
     has_key = has_groq_key()
     with st.sidebar:
         st.markdown("## Settings")
+        experience = st.radio(
+            "Experience",
+            ["Guided demo", "Agent workspace"],
+            index=0,
+            help=(
+                "Guided demo is the day-by-day walkthrough. Agent workspace is the V2 "
+                "operator chat with contacts, activity, plans, finance and meetings."
+            ),
+        )
         live_mode = st.toggle(
             "Live mode (Groq)",
             value=bool(has_key and os.getenv("UI_LIVE") == "1"),
@@ -1985,17 +1997,31 @@ def show():
                 """
             )
         st.divider()
-        st.markdown("**Demo controls**")
-        st.caption(
-            "Advance one simulated day at a time. The waiting room shows which replies "
-            "are due and which threads are parked."
-        )
-        if st.session_state.demo is not None and st.button("Start over"):
-            dispose_demo(st.session_state.demo)
-            st.session_state.demo = None
-            st.rerun()
+        if experience == "Agent workspace":
+            st.markdown("**Workspace controls**")
+            st.caption(
+                "The workspace keeps one persistent operator. Use the chat, or open the "
+                "contact, activity, plan, finance and meeting views."
+            )
+            if st.session_state.ws_agent is not None and st.button("Close workspace"):
+                workspace_ui.reset_workspace()
+                st.rerun()
+        else:
+            st.markdown("**Demo controls**")
+            st.caption(
+                "Advance one simulated day at a time. The waiting room shows which replies "
+                "are due and which threads are parked."
+            )
+            if st.session_state.demo is not None and st.button("Start over"):
+                dispose_demo(st.session_state.demo)
+                st.session_state.demo = None
+                st.rerun()
         st.divider()
         st.caption("EVENT-OPS · simulated end to end")
+
+    if experience == "Agent workspace":
+        workspace_ui.render(live_mode)
+        return
 
     if st.session_state.demo is None:
         render_guided_intake(live_mode)

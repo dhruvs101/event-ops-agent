@@ -1047,33 +1047,79 @@ class OperatorAgent:
         # (for example RoutedCounterparty) to let a model play the rich personas.
         self.counterparties = dict(counterparties or {})
         self.simulator = simulator or ScriptedCounterparty()
+        # UI-only event sink. It is set for the duration of one handle() call and is
+        # deliberately not persisted with the event context.
+        self._on_event = None
 
     # ---- public surface ----------------------------------------------------------
 
-    def handle(self, instruction: str, *, day: int | None = None) -> OperatorReply:
+    def _emit(self, event: str, **payload) -> None:
+        """Send one safe execution event to the optional UI listener."""
+        if self._on_event is None:
+            return
+        row = {"event": event, "day": self.context.day, "simulated": True}
+        row.update(copy.deepcopy(payload))
+        self._on_event(row)
+
+    def handle(
+        self,
+        instruction: str,
+        *,
+        day: int | None = None,
+        on_event=None,
+    ) -> OperatorReply:
+        """Interpret and execute one operator instruction.
+
+        `on_event` receives small, UI-safe dictionaries as each step runs. It is how
+        the Streamlit workspace shows progress instead of waiting for the final reply.
+        """
         instruction = str(instruction or "").strip()
         if day is not None:
             self.context.day = int(day)
-        self.context.say("user", instruction)
+        if on_event is not None:
+            self._on_event = on_event
+        try:
+            self.context.say("user", instruction)
+            self._emit("task_started", instruction=instruction, status=self.context.status)
 
-        intents = self.interpret(instruction)
-        tool_start = len(self.context.tool_calls)
-        activity_start = len(self.context.activity)
-        messages = []
-        for intent in intents:
-            messages.append(self.execute(intent))
-        message = "\n\n".join(part for part in messages if part)
-        self.context.say("assistant", message, intents=intents)
+            intents = self.interpret(instruction)
+            tool_start = len(self.context.tool_calls)
+            activity_start = len(self.context.activity)
+            messages = []
+            for intent in intents:
+                self._emit(
+                    "node_started",
+                    tool=intent.name,
+                    source=intent.source,
+                    args=_safe_payload(intent.params),
+                )
+                messages.append(self.execute(intent))
+                self._emit(
+                    "node_completed",
+                    tool=intent.name,
+                    ok=bool(self.context.tool_calls)
+                    and self.context.tool_calls[-1].get("ok", True),
+                )
+            message = "\n\n".join(part for part in messages if part)
+            self.context.say("assistant", message, intents=intents)
+            self._emit(
+                "task_completed",
+                status=self.context.status,
+                message=message,
+                pending=self.context.pending.summary_row() if self.context.pending else None,
+            )
 
-        return OperatorReply(
-            message=message,
-            intents=intents,
-            tool_calls=copy.deepcopy(self.context.tool_calls[tool_start:]),
-            activity=copy.deepcopy(self.context.activity[activity_start:]),
-            pending=self.context.pending.summary_row() if self.context.pending else None,
-            status=self.context.status,
-            summary=self.context.status_summary(),
-        )
+            return OperatorReply(
+                message=message,
+                intents=intents,
+                tool_calls=copy.deepcopy(self.context.tool_calls[tool_start:]),
+                activity=copy.deepcopy(self.context.activity[activity_start:]),
+                pending=self.context.pending.summary_row() if self.context.pending else None,
+                status=self.context.status,
+                summary=self.context.status_summary(),
+            )
+        finally:
+            self._on_event = None
 
     def interpret(self, instruction: str) -> list[Intent]:
         if self.client is not None:
@@ -1084,6 +1130,12 @@ class OperatorAgent:
 
     def execute(self, intent: Intent) -> str:
         handler = getattr(self, f"_tool_{intent.name}", None)
+        self._emit(
+            "tool_requested",
+            tool=intent.name,
+            source=intent.source,
+            args=_safe_payload(intent.params),
+        )
         if handler is None:
             message = f"I do not have a tool called {intent.name!r}."
             self._record_tool(intent, intent.params, {"error": message}, ok=False)
@@ -1118,6 +1170,12 @@ class OperatorAgent:
             result=result,
             ok=ok,
         )
+        self._emit(
+            "tool_completed",
+            tool=intent.name,
+            ok=ok,
+            result=_safe_payload(result),
+        )
 
     # ---- objective ---------------------------------------------------------------
 
@@ -1139,6 +1197,11 @@ class OperatorAgent:
                 "What total sponsorship target and how many stalls should I use?"
             )
         current = self.context.plan.objective
+        before = {
+            "target_inr": current.target_inr,
+            "required_stalls": current.required_stalls,
+            "allocation_mode": current.allocation_mode,
+        }
         target = current.target_inr if amount_inr is None else _money(amount_inr, "target")
         count = current.required_stalls if stalls is None else int(stalls)
         count = _count(count, "stalls")
@@ -1175,6 +1238,15 @@ class OperatorAgent:
         self.context.status = "sourcing"
 
         summary = asdict(self.context.plan.summary())
+        self._emit(
+            "constraint_updated",
+            before=before,
+            after={
+                "target_inr": objective.target_inr,
+                "required_stalls": objective.required_stalls,
+                "allocation_mode": objective.allocation_mode,
+            },
+        )
         if objective.allocation_mode == "equal":
             detail = f"equal allocation, {_inr(objective.per_stall_target_inr)} per stall"
         else:
@@ -1327,6 +1399,13 @@ class OperatorAgent:
                 day=self.context.day,
                 subject=subject,
             )
+            self._emit(
+                "message_sent",
+                contact_id=contact.contact_id,
+                name=contact.name,
+                subject=subject,
+                body=body,
+            )
             if contact.status == "discovered":
                 contact.status = "contacted"
             contact.next_action = "awaiting reply"
@@ -1374,6 +1453,13 @@ class OperatorAgent:
             day=self.context.day,
             subject=f"Message to {contact.name}",
         )
+        self._emit(
+            "message_sent",
+            contact_id=contact.contact_id,
+            name=contact.name,
+            subject=f"Message to {contact.name}",
+            body=text,
+        )
         if contact.status == "discovered":
             contact.status = "contacted"
         contact.next_action = "awaiting reply"
@@ -1418,13 +1504,27 @@ class OperatorAgent:
                 waiting.append(
                     {"contact_id": contact.contact_id, "reason": "the conversation is closed"}
                 )
+                self._emit(
+                    "counterparty_waiting",
+                    contact_id=contact.contact_id,
+                    name=contact.name,
+                    reason="the conversation is closed",
+                )
                 continue
             if state.next_due_day is not None and self.context.day < state.next_due_day:
+                reason = f"the next reply is due on day {state.next_due_day}"
                 waiting.append(
                     {
                         "contact_id": contact.contact_id,
-                        "reason": f"the next reply is due on day {state.next_due_day}",
+                        "reason": reason,
                     }
+                )
+                self._emit(
+                    "counterparty_waiting",
+                    contact_id=contact.contact_id,
+                    name=contact.name,
+                    reason=reason,
+                    expected_day=state.next_due_day,
                 )
                 continue
             if (
@@ -1438,6 +1538,12 @@ class OperatorAgent:
                         "reason": "they are waiting for your answer",
                     }
                 )
+                self._emit(
+                    "counterparty_waiting",
+                    contact_id=contact.contact_id,
+                    name=contact.name,
+                    reason="they are waiting for your answer",
+                )
                 continue
 
             state.next_due_day = None
@@ -1445,6 +1551,13 @@ class OperatorAgent:
             state.absorb(reply)
             if reply.delay_days and reply.act in {"delay", "incomplete", "no_response"}:
                 state.next_due_day = self.context.day + max(1, reply.delay_days)
+                self._emit(
+                    "counterparty_waiting",
+                    contact_id=contact.contact_id,
+                    name=contact.name,
+                    reason=f"the next reply is due on day {state.next_due_day}",
+                    expected_day=state.next_due_day,
+                )
             self.context.counterparty_states[contact.contact_id] = state.to_dict()
 
             if reply.text:
@@ -1453,6 +1566,14 @@ class OperatorAgent:
                     reply.text,
                     day=self.context.day,
                     subject=f"{contact.name} reply",
+                )
+                self._emit(
+                    "message_received",
+                    contact_id=contact.contact_id,
+                    name=contact.name,
+                    act=reply.act,
+                    text=reply.text,
+                    offer_inr=reply.offer_inr,
                 )
             self._apply_counterparty_reply(contact, profile, reply)
             replies.append(
@@ -1520,7 +1641,7 @@ class OperatorAgent:
         reply,
     ) -> None:
         if reply.act in {"counteroffer", "accept"}:
-            self._record_counterparty_offer(contact, profile, reply)
+            offer = self._record_counterparty_offer(contact, profile, reply)
             contact.status = (
                 "tentative"
                 if "needs_internal_approval" in reply.flags
@@ -1529,6 +1650,15 @@ class OperatorAgent:
             )
             contact.next_action = "review the offer, then allocate or approve"
             self.context.status = "sourcing"
+            summary = self.context.plan.summary()
+            self._emit(
+                "ledger_updated",
+                contact_id=contact.contact_id,
+                offer_inr=reply.offer_inr,
+                offer_status=offer.status if offer is not None else None,
+                confirmed_inr=summary.confirmed_inr,
+                tentative_inr=summary.tentative_inr,
+            )
             return
 
         if reply.act == "meeting_request":
@@ -1550,15 +1680,44 @@ class OperatorAgent:
                     },
                 )
                 self.context.status = "awaiting_approval"
+                self._emit(
+                    "meeting_proposed",
+                    contact_id=contact.contact_id,
+                    slots=list(reply.meeting_slots),
+                    approval=self.context.pending.summary_row(),
+                )
+                self._emit(
+                    "approval_requested",
+                    approval=self.context.pending.summary_row(),
+                )
             return
 
         if reply.act == "reject":
+            self._close_counterparty_offer(contact, "rejected")
             contact.status = "declined"
             contact.next_action = "declined"
+            self.context.status = "sourcing"
+            self._emit(
+                "ledger_updated",
+                contact_id=contact.contact_id,
+                confirmed_inr=self.context.plan.summary().confirmed_inr,
+                tentative_inr=self.context.plan.summary().tentative_inr,
+            )
             return
         if reply.act == "withdraw":
+            self._close_counterparty_offer(contact, "withdrawn")
             contact.status = "withdrawn"
             contact.next_action = "withdrawn"
+            self.context.status = "sourcing"
+            summary = self.context.plan.summary()
+            self._emit(
+                "ledger_updated",
+                contact_id=contact.contact_id,
+                confirmed_inr=summary.confirmed_inr,
+                tentative_inr=summary.tentative_inr,
+                shortfall_inr=summary.shortfall_inr,
+                slots_open=summary.slots_open,
+            )
             return
         if reply.act in {"question", "incomplete", "info"}:
             if contact.status == "discovered":
@@ -1568,6 +1727,24 @@ class OperatorAgent:
             )
             return
         contact.next_action = "waiting for a reply"
+
+    def _close_counterparty_offer(self, contact: Contact, status: str):
+        """Remove a withdrawn or rejected counterparty from live sponsorship money."""
+        plan = self.context.plan
+        for offer in plan.offers:
+            if offer.sponsor_id != contact.contact_id:
+                continue
+            if offer.status in {"withdrawn", "rejected"}:
+                continue
+            if status == "rejected" and offer.status != "confirmed":
+                plan.reject(offer.offer_id)
+                offer.note = "declined by the simulated counterparty"
+            else:
+                plan.withdraw(offer.offer_id)
+            contact.offer_inr = None
+            contact.slot_id = None
+            return offer
+        return None
 
     def _record_counterparty_offer(
         self,
@@ -1650,6 +1827,8 @@ class OperatorAgent:
         contact.status = "meeting_requested"
         contact.next_action = "awaiting operator approval"
         self.context.status = "awaiting_approval"
+        self._emit("meeting_proposed", contact_id=contact.contact_id, approval=approval.summary_row())
+        self._emit("approval_requested", approval=approval.summary_row())
         message = (
             f"Proposed a simulated meeting with {contact.name} on day {proposed_day}. "
             "Nothing is booked until you approve it."
@@ -1744,6 +1923,7 @@ class OperatorAgent:
         )
         self.context.pending = approval
         self.context.status = "awaiting_approval"
+        self._emit("approval_requested", approval=approval.summary_row())
         message = (
             f"Proposed {self._sponsor_name(offer.sponsor_id)} for {allocation.slot_id} "
             f"at {_inr(offer.amount_inr)}. The slot is reserved, not confirmed. "
@@ -1842,6 +2022,13 @@ class OperatorAgent:
                     and summary.slots_filled >= summary.required_stalls
                     else "sourcing"
                 )
+                self._emit(
+                    "ledger_updated",
+                    confirmed_inr=summary.confirmed_inr,
+                    tentative_inr=summary.tentative_inr,
+                    shortfall_inr=summary.shortfall_inr,
+                    slots_filled=summary.slots_filled,
+                )
                 message = (
                     f"Approved. Confirmed {_inr(summary.confirmed_inr)} of "
                     f"{_inr(summary.target_inr)}; shortfall {_inr(summary.shortfall_inr)}; "
@@ -1861,6 +2048,12 @@ class OperatorAgent:
                 pending.status = "approved"
                 self.context.pending = None
                 self.context.status = "sourcing"
+                self._emit(
+                    "meeting_confirmed",
+                    contact_id=contact.contact_id,
+                    name=contact.name,
+                    meeting=copy.deepcopy(contact.meeting),
+                )
                 return (
                     f"Meeting with {contact.name} confirmed for day "
                     f"{contact.meeting['day']} (simulated; no calendar was touched)."
@@ -1918,6 +2111,13 @@ class OperatorAgent:
         self.context.pending = None
         summary = self.context.plan.summary()
         self.context.status = "approved"
+        self._emit(
+            "ledger_updated",
+            version=review.current.version,
+            confirmed_inr=summary.confirmed_inr,
+            tentative_inr=summary.tentative_inr,
+            shortfall_inr=summary.shortfall_inr,
+        )
         message = (
             f"Approved plan version {review.current.version}. Committed "
             f"{len(refs)} side-effect reference(s); confirmed sponsorship is now "
@@ -1938,6 +2138,13 @@ class OperatorAgent:
                 pending.status = "rejected"
                 self.context.pending = None
                 self.context.status = "sourcing"
+                summary = self.context.plan.summary()
+                self._emit(
+                    "ledger_updated",
+                    confirmed_inr=summary.confirmed_inr,
+                    tentative_inr=summary.tentative_inr,
+                    shortfall_inr=summary.shortfall_inr,
+                )
                 return (
                     "Rejected the allocation proposal. The slot is open again and "
                     "nothing was confirmed."
@@ -2070,6 +2277,17 @@ class OperatorAgent:
             payload={"version": version.version, "supersedes": version.supersedes},
         )
         self.context.status = "awaiting_approval"
+        self._emit(
+            "plan_revised",
+            version=version.version,
+            reason=reason,
+            changes=list(version.changes),
+            supersedes=version.supersedes,
+        )
+        self._emit(
+            "approval_requested",
+            approval=self.context.pending.summary_row(),
+        )
         detail = "; ".join(version.changes)
         message = (
             f"Revision v{version.version} is ready and awaiting approval. "
@@ -2196,6 +2414,24 @@ def _as_int(value, label: str) -> int:
         except (TypeError, ValueError) as exc:
             raise ClarificationNeeded(f"{label} must be a whole number.") from exc
     return value
+
+
+def _safe_payload(value, depth: int = 0):
+    """A small JSON-safe copy of a tool argument or result for the activity feed."""
+    if depth > 4:
+        return "..."
+    if isinstance(value, dict):
+        return {
+            str(key): _safe_payload(item, depth + 1)
+            for key, item in list(value.items())[:40]
+        }
+    if isinstance(value, (list, tuple)):
+        return [_safe_payload(item, depth + 1) for item in list(value)[:20]]
+    if isinstance(value, str):
+        return value if len(value) <= 240 else value[:237] + "..."
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return str(value)[:240]
 
 
 def _next_action_text(value: str) -> str:

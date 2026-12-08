@@ -601,22 +601,36 @@ class SponsorshipPlan:
         )
         return allocation
 
-    def withdraw(self, offer_id: str) -> SponsorOffer:
-        """Withdraw an offer, release its allocation and reopen the slot."""
+    def _close_offer(self, offer_id: str, status: str) -> SponsorOffer:
+        """Close an offer, release its allocation and reopen any slot it held.
+
+        This covers confirmed revenue as well as an approved or proposed offer that
+        reserved a slot. A closed sponsor must not leave a ghost reservation behind.
+        """
+        if status not in CLOSED_STATUSES:
+            raise ObjectiveError(f"{status!r} is not a closed offer status")
         offer = self._offer(offer_id)
-        offer.status = "withdrawn"
+        offer.status = status
         offer.version += 1
         for allocation in self.allocations:
             if allocation.offer_id != offer_id:
                 continue
-            if allocation.status == "confirmed":
-                slot = self._slot(allocation.slot_id)
+            slot = self._slot(allocation.slot_id)
+            if slot.offer_id == offer_id:
                 slot.status = "open"
                 slot.sponsor_id = None
                 slot.offer_id = None
             allocation.status = "released"
-        self._record("offer_withdrawn", offer_id=offer_id)
+        self._record(f"offer_{status}", offer_id=offer_id)
         return offer
+
+    def withdraw(self, offer_id: str) -> SponsorOffer:
+        """Withdraw an offer, release its allocation and reopen the slot."""
+        return self._close_offer(offer_id, "withdrawn")
+
+    def reject(self, offer_id: str) -> SponsorOffer:
+        """Reject an offer, release its allocation and reopen the slot."""
+        return self._close_offer(offer_id, "rejected")
 
     # ---- objective revision ------------------------------------------------------------
 
