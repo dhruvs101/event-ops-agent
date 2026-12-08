@@ -24,6 +24,9 @@ rupee in a plain-arithmetic ledger. Everything is simulated; nothing is sent or 
 
 # replay-mode UI: no key needed
 .venv\Scripts\python.exe -m streamlit run ui/app.py
+
+# seeded replay: 27 instructions, 190 recorded events, Rs 50,000 confirmed
+.venv\Scripts\python.exe -m scripts.replay_demo --verify
 ```
 
 ## Status
@@ -46,7 +49,9 @@ profiles and limits, multi-turn memory, delayed and incomplete replies, countero
 withdrawals and meeting requests, with deterministic fixtures as the offline default.
 Part 17 adds the V2 agent workspace: a persistent operator chat beside contacts, live
 activity, plan review, finance and meetings, with streamed tool and state events. The
-guided demo remains the default page.
+guided demo remains the default page. Part 18 adds the reliability layer: checkpoint and
+idempotency tests, a redacted execution log with a safe retry, and a seeded Campus Fest
+replay that always produces the same money and events.
 
 ## Sponsorship objectives (V2 foundation)
 
@@ -228,6 +233,44 @@ status container instead of waiting for the final reply. The persisted `activity
 Replay remains the default. The **Live mode (Groq)** toggle only changes interpretation; the
 workspace still uses the deterministic `ScriptedCounterparty` unless a simulator is passed in
 code.
+
+## Replay, observability and demo safety
+
+`src/replay.py` defines a seeded Campus Fest scenario: one event, three cautious cafes and
+27 fixed instructions. Offline it always ends with three filled stalls, Rs 50,000 confirmed,
+no shortfall and the same 190 execution events. `run_scenario()` returns the event context,
+the replies and a recorded event list; `compare_runs()` proves two runs are identical.
+
+```python
+from src.replay import CAMPUS_FEST, compare_runs, run_scenario
+
+first = run_scenario(CAMPUS_FEST)
+second = run_scenario(CAMPUS_FEST)
+assert first.matches_expected()
+assert all(compare_runs(first, second).values())
+first.save("output/replay-campus-fest.json")
+```
+
+The workspace intake also has **Open the Campus Fest replay**, which loads that finished run
+as a live, inspectable session. The replay artefact contains the simulated context and the
+UI-safe events, never a key or a private counterparty limit.
+
+`src/observability.py` adds an append-only `RunLog`. It redacts `GROQ_API_KEY`-style values,
+bearer tokens and secret-looking keys, counts failures and retries, and produces a safe
+recovery suggestion. The operator accepts `event_log=` and records every streamed event in
+it; the Activity tab exposes the summary. A failed step can be retried with **Retry the last
+failed step** or `agent.handle("Retry the last step.")`. A retry repeats only a local,
+simulated tool: allocation and meetings still stop at human approval.
+
+`tests/test_part18.py` covers the specification's restart and idempotency cases: a pending
+allocation survives `save()`/`load()` and confirms once, approving twice does not duplicate
+money, a meeting request survives a restart and books once, changing the target keeps the
+conversation, and a partially filled stall board still reports the revenue shortfall.
+
+For a hosted demo, the public page needs no visitor key and each browser session starts with
+its own event. **Start over** and **New event** clear that session; the seeded replay is the
+fastest way to return to a known, fully populated state. Nothing is shared or written back to
+the repository.
 
 ## Deploy on Streamlit Community Cloud
 

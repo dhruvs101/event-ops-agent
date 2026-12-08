@@ -18,7 +18,8 @@ from pathlib import Path
 
 import streamlit as st
 
-from src import llm
+from src import llm, observability
+from src import replay as replay_scenarios
 from src.event_spec import load_event, track_budget
 from src.operator import EventContext, OperatorAgent
 
@@ -347,6 +348,18 @@ def render_intake(live_mode: bool) -> None:
         start_workspace(event, live_mode)
         st.rerun()
 
+    st.divider()
+    st.markdown("#### Seeded replay")
+    st.caption(
+        "The replay runs the fixed Campus Fest scenario offline: three cautious cafes, "
+        "27 instructions, Rs 50,000 confirmed across three stalls. It always produces "
+        "the same conversation, events and money, so a walkthrough and a test see the "
+        "same result."
+    )
+    if st.button("Open the Campus Fest replay", key="ws-open-replay"):
+        start_seeded_replay()
+        st.rerun()
+
 
 def start_workspace(event: dict, live_mode: bool) -> OperatorAgent:
     """Create the persistent operator for one event and seed a welcome message."""
@@ -376,10 +389,27 @@ def start_workspace(event: dict, live_mode: bool) -> OperatorAgent:
     return agent
 
 
+def start_seeded_replay(scenario=None):
+    """Open the workspace on a fully seeded, deterministic replay."""
+    run = replay_scenarios.run_scenario(scenario)
+    st.session_state.ws_agent = run.agent
+    st.session_state.ws_live = False
+    st.session_state.ws_events = list(run.events[-12:])
+    st.session_state.ws_replay = {
+        "scenario": run.scenario.key,
+        "title": run.scenario.title,
+        "matches_expected": run.matches_expected(),
+        "summary": run.summary,
+        "events": len(run.events),
+    }
+    return run
+
+
 def reset_workspace() -> None:
     st.session_state.ws_agent = None
     st.session_state.ws_events = []
     st.session_state.pop("ws_prompt", None)
+    st.session_state.pop("ws_replay", None)
 
 
 # --------------------------------------------------------------------------- page
@@ -397,6 +427,13 @@ def render(live_mode: bool) -> None:
     if pending_prompt:
         run_instruction(agent, pending_prompt)
     render_header(context)
+    replay_info = st.session_state.get("ws_replay")
+    if replay_info:
+        expected = "matches the seeded outcome" if replay_info.get("matches_expected") else "differs from the seeded outcome"
+        st.caption(
+            f"Seeded replay · {replay_info.get('title')} · {expected} · "
+            f"{replay_info.get('events')} recorded events"
+        )
     if st.button("New event", key="ws-new-event"):
         reset_workspace()
         st.rerun()
@@ -416,7 +453,7 @@ def render(live_mode: bool) -> None:
     with tabs[1]:
         render_contacts_tab(agent)
     with tabs[2]:
-        render_activity_tab(context)
+        render_activity_tab(agent)
     with tabs[3]:
         render_plans_tab(agent)
     with tabs[4]:
@@ -695,12 +732,25 @@ def render_contacts_tab(agent: OperatorAgent) -> None:
 # --------------------------------------------------------------------------- activity
 
 
-def render_activity_tab(context: EventContext) -> None:
+def render_activity_tab(agent: OperatorAgent) -> None:
+    context = agent.context
     st.markdown("#### Live activity")
     st.caption(
         "A user-visible feed of tools, state changes, messages and approvals. "
         "No private chain-of-thought is shown."
     )
+    failed = [call for call in context.tool_calls if not call.get("ok", True)]
+    if failed:
+        last = failed[-1]
+        recovery = observability.recovery_action(last)
+        st.warning(
+            f"The last `{last.get('tool')}` step failed: "
+            f"{(last.get('result') or {}).get('error', 'unknown error')}"
+        )
+        st.caption(f"Safe recovery: {recovery['label']}")
+        if st.button("Retry the last failed step", key="ws-retry-failed"):
+            st.session_state.ws_prompt = "Retry the last step."
+            st.rerun()
     if not context.activity:
         st.info("No activity yet.")
         return
@@ -716,6 +766,9 @@ def render_activity_tab(context: EventContext) -> None:
                 unsafe_allow_html=True,
             )
             st.code(safe_json({"args": call.get("args", {}), "result": call.get("result", {})}))
+    if agent.event_log is not None:
+        with st.expander("Execution log summary"):
+            st.json(agent.event_log.summary())
     with st.expander("Raw event stream"):
         st.json(context.activity)
 

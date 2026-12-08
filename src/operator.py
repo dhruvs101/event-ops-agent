@@ -42,6 +42,11 @@ from src.personas import personas_for
 from src.pitch import template as pitch_template
 from src.revisions import PlanReview, PlanVersion, RevisionError, RevisionRequest
 
+try:  # the log is an optional observer; importing it must never break the operator
+    from src.observability import RunLog
+except Exception:  # pragma: no cover - only if a partial install ships
+    RunLog = None  # type: ignore[assignment]
+
 CURRENCY = "INR"
 MODE = "simulation"
 
@@ -62,6 +67,7 @@ INTENT_NAMES = (
     "get_status",
     "list_contacts",
     "cancel",
+    "retry_last",
     "help",
     "clarify",
 )
@@ -796,6 +802,12 @@ def rules_interpret(instruction: str, context: EventContext) -> list[Intent]:
     if any(phrase in text for phrase in ("what can you do", "help me", "capabilities")):
         return [Intent("help")]
 
+    if re.match(
+        r"^(?:please\s+)?(?:retry|try again|run that again|retry that|retry the last)",
+        text,
+    ):
+        return [Intent("retry_last")]
+
     if _is_approval(text):
         return [Intent("approve")]
     if _is_rejection(text):
@@ -1033,6 +1045,7 @@ class OperatorAgent:
         client=None,
         counterparties: dict[str, CounterpartyProfile] | None = None,
         simulator=None,
+        event_log=None,
     ):
         self.context = context
         self.cafes = copy.deepcopy(cafes) if cafes is not None else load_cafes()
@@ -1050,15 +1063,22 @@ class OperatorAgent:
         # UI-only event sink. It is set for the duration of one handle() call and is
         # deliberately not persisted with the event context.
         self._on_event = None
+        # Optional append-only execution log. Also not persisted in the event context;
+        # `activity` and `tool_calls` remain the durable business records.
+        if event_log is None and RunLog is not None:
+            event_log = RunLog()
+        self.event_log = event_log
 
     # ---- public surface ----------------------------------------------------------
 
     def _emit(self, event: str, **payload) -> None:
         """Send one safe execution event to the optional UI listener."""
-        if self._on_event is None:
-            return
         row = {"event": event, "day": self.context.day, "simulated": True}
         row.update(copy.deepcopy(payload))
+        if self.event_log is not None:
+            self.event_log.append(row)
+        if self._on_event is None:
+            return
         self._on_event(row)
 
     def handle(
@@ -1139,15 +1159,18 @@ class OperatorAgent:
         if handler is None:
             message = f"I do not have a tool called {intent.name!r}."
             self._record_tool(intent, intent.params, {"error": message}, ok=False)
+            self._emit("tool_failed", tool=intent.name, error=message)
             return message
         try:
             message, result = handler(**intent.params)
         except ClarificationNeeded as exc:
             self._record_tool(intent, intent.params, {"error": str(exc)}, ok=False)
+            self._emit("tool_failed", tool=intent.name, error=str(exc))
             return str(exc)
         except (ObjectiveError, RevisionError, OperatorError, ValueError) as exc:
             message = f"I could not do that: {exc}"
             self._record_tool(intent, intent.params, {"error": str(exc)}, ok=False)
+            self._emit("tool_failed", tool=intent.name, error=str(exc))
             return message
         self._record_tool(intent, intent.params, result)
         return message
@@ -2348,10 +2371,58 @@ class OperatorAgent:
             "I can: set or update the sponsorship objective; discover cafes or "
             "catering vendors; prepare simulated outreach, send a follow-up and show a "
             "conversation; check for simulated replies; propose a sponsor allocation or "
-            "a meeting; request a plan revision; show status; and approve or reject a "
-            "pending proposal. Nothing is sent, booked or confirmed without approval."
+            "a meeting; request a plan revision; show status; retry the last failed step; "
+            "and approve or reject a pending proposal. Nothing is sent, booked or confirmed "
+            "without approval."
         )
         return message, {"tools": list(INTENT_NAMES)}
+
+    def _tool_retry_last(self, **_):
+        """Re-run the most recent failed tool, with the same arguments.
+
+        The retry repeats only a local, simulated operation. It cannot confirm money,
+        book a meeting or send a message on its own because those tools still create a
+        pending approval rather than a commitment.
+        """
+        failed = None
+        for entry in reversed(self.context.tool_calls):
+            if entry.get("ok", True):
+                continue
+            if entry.get("tool") in {"retry_last", "tool_retry_last"}:
+                continue
+            failed = entry
+            break
+        if failed is None:
+            return (
+                "There is no failed step to retry. Nothing was changed.",
+                {"retried": False, "reason": "no_failure"},
+            )
+
+        attempt = 1 + sum(
+            1
+            for entry in self.context.tool_calls
+            if entry.get("tool") == failed.get("tool")
+            and entry.get("args") == failed.get("args")
+        )
+        tool = str(failed.get("tool"))
+        args = copy.deepcopy(failed.get("args") or {})
+        try:
+            retry_intent = Intent(tool, args)
+        except OperatorError:
+            return (
+                f"I cannot retry `{tool}` because it is not an allowed tool.",
+                {"retried": False, "reason": "unknown_tool", "tool": tool},
+            )
+        self._emit("tool_retry_started", tool=tool, attempt=attempt, args=_safe_payload(args))
+        reply = self.execute(retry_intent)
+        last_ok = bool(self.context.tool_calls[-1].get("ok", True))
+        self._emit("tool_retried", tool=tool, attempt=attempt, ok=last_ok)
+        prefix = "Retried the failed step" if last_ok else "The retry still failed"
+        return f"{prefix} (`{tool}`). {reply}", {
+            "retried": True,
+            "tool": tool,
+            "ok": last_ok,
+        }
 
     def _tool_cancel(self, reason: str = "operator cancelled", **_):
         if self.context.review is not None and self.context.review.status == "committed":
@@ -2507,6 +2578,7 @@ Allowed intents:
 - request_changes: revise a plan with a reason. Use for rejection, "too expensive" or
   "find alternatives".
 - reject / approve: answer a pending proposal only.
+- retry_last: repeat the most recent failed tool with the same arguments.
 - get_status / list_contacts / cancel / help / clarify.
 
 Rules:
