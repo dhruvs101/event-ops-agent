@@ -44,6 +44,29 @@ NEXT_ACTION_LABELS = {
     "ask_keep_sourcing_or_stop": "decide whether to keep sourcing or stop",
     "ask_raise_value_or_revise_target": "raise the offer value or revise the target",
 }
+INTENT_LABELS = {
+    "set_objective": "set objective",
+    "update_objective": "set objective",
+    "discover_cafes": "find cafes",
+    "discover_vendors": "find caterers",
+    "contact_cafe": "contact cafes",
+    "contact_vendor": "contact caterers",
+    "send_message": "message",
+    "check_replies": "check replies",
+    "get_conversation": "read conversation",
+    "schedule_meeting": "propose meeting",
+    "allocate_sponsor": "reserve allocation",
+    "request_changes": "revise plan",
+    "reject": "reject",
+    "approve": "approve",
+    "get_status": "status",
+    "list_contacts": "list contacts",
+    "cancel": "cancel",
+    "retry_last": "retry",
+    "help": "help",
+    "clarify": "clarify",
+}
+
 EVENT_ICONS = {
     "task_started": "▶",
     "node_started": "→",
@@ -53,6 +76,9 @@ EVENT_ICONS = {
     "message_received": "↩",
     "counterparty_waiting": "◷",
     "decision_selected": "◆",
+    "plan_created": "◆",
+    "plan_observed": "·",
+    "plan_completed": "■",
     "constraint_updated": "⚙",
     "approval_requested": "!",
     "plan_revised": "↻",
@@ -173,6 +199,23 @@ def format_event(event: dict) -> str:
     prefix = f"**Day {day}** " if day is not None else ""
     if kind == "task_started":
         return f"{icon} {prefix}Agent started: {event.get('instruction', '')}"
+    if kind == "plan_created":
+        steps = event.get("steps") or []
+        return f"{icon} {prefix}Plan: " + " → ".join(steps) if steps else (
+            f"{icon} {prefix}Plan created"
+        )
+    if kind == "decision_selected":
+        return (
+            f"{icon} {prefix}Decision {event.get('step', '?')}/{event.get('total', '?')}: "
+            f"{event.get('decision', event.get('tool', 'step'))}"
+        )
+    if kind == "plan_observed":
+        return (
+            f"{icon} {prefix}Observed result, "
+            f"{event.get('remaining', 0)} step(s) remaining"
+        )
+    if kind == "plan_completed":
+        return f"{icon} {prefix}Plan complete ({event.get('steps', 0)} step(s))"
     if kind == "node_started":
         return f"{icon} {prefix}Running `{event.get('tool')}`"
     if kind == "tool_requested":
@@ -627,8 +670,11 @@ def render_agent_tab(agent: OperatorAgent) -> None:
                     st.markdown(message.get("text", ""))
                     intents = message.get("intents") or []
                     if intents:
-                        names = ", ".join(intent.get("name", "?") for intent in intents)
-                        st.caption(f"tools: {names}")
+                        names = " → ".join(
+                            INTENT_LABELS.get(intent.get("name", ""), intent.get("name", "?"))
+                            for intent in intents
+                        )
+                        st.caption(f"Plan: {names}")
 
         if context.pending is not None:
             render_inline_approval(agent)
@@ -644,10 +690,13 @@ def render_agent_tab(agent: OperatorAgent) -> None:
         st.caption("Quick actions")
         quick = [
             ("Set objective", "Set a Rs 50,000 target across 3 stalls."),
+            (
+                "Dinner + 50k",
+                "two day campus event want dinner and 50k in sponsorships through 3 stalls",
+            ),
             ("Find cafes", "Find 3 cafes."),
-            ("Contact the best", "Contact the best cafe."),
-            ("Check replies", "Check replies."),
-            ("Status", "Show status."),
+            ("Message cafes", "Message these cafes."),
+            ("Contact caterers", "Contact the caterers."),
         ]
         columns = st.columns(len(quick))
         for index, (label, instruction) in enumerate(quick):
@@ -782,20 +831,19 @@ def render_activity_rows(rows, *, compact: bool = False) -> None:
         return
     for entry in rows:
         icon = "✓" if entry.get("ok", True) else "×"
-        action = str(entry.get("action", "action")).replace("_", " ")
-        tool = entry.get("tool", "")
+        raw_action = str(entry.get("action", "action"))
+        action = INTENT_LABELS.get(raw_action, raw_action.replace("_", " "))
         state = entry.get("state", "")
         when = f"day {entry.get('day', 0)}"
         detail = summarise_result(entry.get("result") or {})
         st.markdown(
             f"{icon} **{escape(action)}** "
             f"<span class='muted'>{escape(when)}</span>"
-            + (f" <span class='chip'>{escape(tool)}</span>" if tool and not compact else "")
             + (f" <span class='muted'>· {escape(state)}</span>" if state and not compact else ""),
             unsafe_allow_html=True,
         )
-        if detail and not compact:
-            st.caption(detail)
+        if detail:
+            st.caption(detail[:180])
 
 
 # --------------------------------------------------------------------------- contacts

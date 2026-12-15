@@ -86,9 +86,21 @@ side-effect references once, so replaying it cannot duplicate a booking or confi
 
 ## Operator Agent
 
-`src/operator.py` is the V2 conversational layer. It parses one instruction into a fixed
-list of intents, runs the matching deterministic tool, and records the action and its result
-in an activity feed. The same context survives follow-up instructions:
+`src/operator.py` is the V2 conversational layer. A LangGraph loop in
+`src/operator_graph.py` plans one instruction into an ordered list of allowed tools, executes
+them one at a time, observes each result, and only then finishes. That is what lets one
+sentence set the objective, source cafes and caterers, and start outreach:
+
+```python
+agent.handle("two day campus event want dinner and 50k in sponsorships through 3 stalls")
+agent.handle("Find cafes for sponsorship and also contact caterers for dinner.")
+agent.handle("Message these cafes.")
+```
+
+Collective references (`these cafes`, `the caterers`, `all of them`) resolve against the
+discovered contacts and never become a fake contact id. Cafes and caterers have separate
+outreach tools, and unknown named contacts get a clarifying question instead of a failed tool
+call. The same context survives follow-up instructions:
 
 ```python
 from src.cafes import load_cafes
@@ -100,10 +112,11 @@ agent.handle("Find six candidates.")
 agent.handle("Show status.")
 ```
 
-Offline, interpretation is keyword and regex rules, so a replay is identical. Passing a Groq
-client enables the model for intent choice only: the model returns a JSON intent list, the
-code validates every name and value, and the rules take over if the answer is invalid. Money,
-slot capacity, allocation and approval remain deterministic.
+Offline, planning is deterministic, so a replay is identical. The rules cover compound
+instructions, collective references and constraint wording such as "don't accept less than".
+Passing a Groq client only helps with sentences the rules cannot classify: the model returns a
+JSON intent list, the code validates every name and value, and the rules take over if the
+answer is invalid. Money, slot capacity, allocation and approval remain deterministic.
 
 Approval is enforced in the model, not just the page. `allocate_sponsor` reserves a slot and
 creates a pending approval; only a human `approve` calls `confirm`. A rejection releases the
@@ -227,10 +240,11 @@ build on the same event state instead of restarting the run.
   slots. No calendar is touched.
 
 `OperatorAgent.handle(..., on_event=callback)` emits small, JSON-safe dictionaries as the
-work runs: `task_started`, `node_started`, `tool_requested`, `tool_completed`,
-`message_sent`, `message_received`, `counterparty_waiting`, `constraint_updated`,
-`approval_requested`, `plan_revised`, `ledger_updated`, `meeting_proposed`,
-`meeting_confirmed` and `task_completed`. The Streamlit workspace writes them into a live
+work runs: `task_started`, `plan_created`, `decision_selected`, `node_started`,
+`tool_requested`, `tool_completed`, `plan_observed`, `message_sent`, `message_received`,
+`counterparty_waiting`, `constraint_updated`, `approval_requested`, `plan_revised`,
+`ledger_updated`, `meeting_proposed`, `meeting_confirmed`, `plan_completed` and
+`task_completed`. The Streamlit workspace writes them into a live
 status container instead of waiting for the final reply. The persisted `activity` and
 `tool_calls` lists remain the durable feed after a rerun.
 

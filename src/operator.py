@@ -56,6 +56,7 @@ INTENT_NAMES = (
     "discover_cafes",
     "discover_vendors",
     "contact_cafe",
+    "contact_vendor",
     "send_message",
     "check_replies",
     "get_conversation",
@@ -662,7 +663,18 @@ def extract_days(text: str) -> int:
 
 def find_track(text: str) -> str:
     catering = any(
-        word in text for word in ("catering", "caterer", "vendor", "food", "menu")
+        word in text
+        for word in (
+            "catering",
+            "caterer",
+            "vendor",
+            "food",
+            "menu",
+            "dinner",
+            "lunch",
+            "meal",
+            "cater",
+        )
     )
     sponsorship = any(
         word in text for word in ("sponsor", "cafe", "stall", "slot", "brand")
@@ -699,6 +711,162 @@ def find_contact_ref(text: str, context: EventContext) -> str | None:
         if name in text or name.removeprefix("the ") in text:
             return contact.contact_id
     return None
+
+
+def has_discovery_verb(text: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:find|discover|source|shortlist|look\s+for|search|show|"
+            r"suggest|options|candidates|backup)\b",
+            text,
+        )
+    )
+
+
+def has_contact_verb(text: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:contact|message|email|reach\s+out(?:\s+to)?|"
+            r"start\s+(?:a\s+)?conversations?|write\s+to|tell|ask|reply\s+to)\b",
+            text,
+        )
+    )
+
+
+def has_catering_need(text: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:catering|caterer|caterers|vendor|vendors|food|menu|dinner|"
+            r"lunch|meal|cater)\b",
+            text,
+        )
+    )
+
+
+def discovery_kinds(text: str, track: str) -> list[str]:
+    """Which directories one instruction should look in, in a sensible order."""
+    kinds: list[str] = []
+    if track in {"sponsorship", "all"} or re.search(
+        r"\b(?:cafe|cafes|sponsor|sponsors|brand|brands|stall|stalls|slot|slots)\b",
+        text,
+    ):
+        kinds.append("cafe")
+    if has_catering_need(text):
+        kinds.append("vendor")
+    if not kinds:
+        kinds.append("vendor" if track == "catering" else "cafe")
+    return kinds
+
+
+def _contact_command_target(text: str) -> str | None:
+    match = re.search(
+        r"\b(?:contact|message|email|reach\s+out\s+to|write\s+to|"
+        r"send\s+(?:a\s+message\s+)?to|"
+        r"start\s+(?:a\s+)?conversations?\s+with|tell|ask)\s+(.+)$",
+        text,
+    )
+    return match.group(1).strip(" .!?") if match else None
+
+
+def collective_contact_target(
+    text: str,
+    context: EventContext,
+    track: str,
+) -> tuple[str, int] | None:
+    """Resolve 'these cafes', 'the caterers' or 'all of them' to a contact kind.
+
+    Returns (kind, count), where kind is cafe, vendor or all. A specific contact name
+    never lands here: unresolved named text falls through so the tool can ask.
+    """
+    target = _contact_command_target(text) or ""
+    lowered = target.lower()
+
+    if re.match(r"^(?:all\s+(?:of\s+)?)?(?:them|everyone|both)\b", lowered):
+        if re.search(r"\b(?:cafes?|sponsors?|brands?)\b", text) and not has_catering_need(text):
+            return "cafe", 20
+        if has_catering_need(text):
+            return "vendor", 20
+        known_kinds = {contact.kind for contact in context.contacts.values()}
+        if track == "all" or known_kinds == {"cafe", "vendor"}:
+            return "all", 20
+        if known_kinds == {"vendor"}:
+            return "vendor", 20
+        return "cafe", 20
+
+    generic = re.match(
+        r"^(?:(?:all|every|both|these|those|the)\s+)*"
+        r"(?:best|top|first|next|available|discovered|remaining)?\s*"
+        r"(cafes?|sponsors?|brands?|vendors?|caterers?|catering\s+vendors?|candidates?)\b",
+        lowered,
+    )
+    if generic:
+        word = generic.group(1)
+        plural = word.endswith("s") or bool(
+            re.search(r"\b(?:all|every|both|these|those)\b", lowered)
+        )
+        count = 20 if plural else 1
+        mentions_cafes = bool(
+            re.search(r"\b(?:cafes?|sponsors?|brands?)\b", lowered)
+        )
+        mentions_vendors = bool(
+            re.search(r"\b(?:vendors?|caterers?|catering)\b", lowered)
+        )
+        if mentions_cafes and mentions_vendors:
+            return "all", 20
+        if word.startswith(("vendor", "caterer", "catering")):
+            return "vendor", count
+        if word.startswith("candidate"):
+            return ("all", 20) if track == "all" else (
+                ("vendor", 20) if track == "catering" else ("cafe", 20)
+            )
+        return "cafe", count
+
+    return None
+
+
+def _discovery_intents(kinds: list[str], limit: int | None = None) -> list[Intent]:
+    intents: list[Intent] = []
+    for kind in kinds:
+        if kind == "vendor":
+            intents.append(Intent("discover_vendors", {"limit": limit or 3}))
+        else:
+            intents.append(Intent("discover_cafes", {"limit": limit or 5}))
+    return intents
+
+
+def _contact_intents(
+    context: EventContext,
+    kind: str,
+    contact_id: str | None,
+    count: int,
+) -> list[Intent]:
+    """Turn a resolved target into one or more first-class outreach intents."""
+    if contact_id:
+        contact = context.contacts.get(contact_id)
+        if contact is not None:
+            tool = "contact_vendor" if contact.kind == "vendor" else "contact_cafe"
+        else:
+            # Unknown named targets default to the cafe tool, which asks for a known name.
+            tool = "contact_cafe"
+        return [Intent(tool, {"contact_id": contact_id, "count": 1})]
+
+    if kind == "all":
+        available = [
+            candidate
+            for candidate in ("cafe", "vendor")
+            if any(contact.kind == candidate for contact in context.contacts.values())
+        ]
+        if not available:
+            available = ["cafe"]
+    else:
+        available = [kind]
+    return [
+        Intent(
+            "contact_vendor" if candidate == "vendor" else "contact_cafe",
+            {"contact_id": None, "count": count},
+        )
+        for candidate in available
+    ]
 
 
 def find_offer_ref(text: str, context: EventContext) -> str | None:
@@ -751,10 +919,12 @@ def _message_body(instruction: str, contact_name: str = "") -> str:
 
 
 def _is_approval(text: str) -> bool:
-    positive = any(
+    # "three approved sponsors" is a condition, not an instruction to approve a plan.
+    if re.search(r"\b(?:once|after|when|whenever|until|before|if)\b", text):
+        return False
+    positive = bool(re.search(r"\bapprove\b", text)) or any(
         phrase in text
         for phrase in (
-            "approve",
             "go ahead",
             "accept the plan",
             "confirm the plan",
@@ -838,11 +1008,123 @@ def rules_interpret(instruction: str, context: EventContext) -> list[Intent]:
             )
         ]
 
-    wants_send = re.match(
-        r"^(?:please\s+)?(?:tell|ask|message|reply\s+to|answer|write\s+to)\s+",
-        text,
-    ) or re.match(r"^(?:please\s+)?send\s+(?:a\s+message\s+)?to\s+", text)
+    # An instruction can describe a limit without asking us to change the objective.
+    if re.search(r"\b(?:don'?t|do\s+not|never)\s+(?:accept|settle\s+for|go\s+below)\b", text):
+        return [
+            Intent(
+                "clarify",
+                {
+                    "question": (
+                        "Understood. I will treat that as a floor, not as the total target, "
+                        "and I have not changed the objective. Tell me the total target and "
+                        "stall count separately if you want me to update it."
+                    )
+                },
+            )
+        ]
+
+    no_outreach = any(
+        phrase in text
+        for phrase in (
+            "before contacting anyone",
+            "before contacting anybody",
+            "before you contact",
+            "without contacting",
+            "don't contact",
+            "do not contact",
+            "not contact anyone",
+            "no one yet",
+            "options first",
+        )
+    )
+    wants_send = bool(
+        re.match(
+            r"^(?:please\s+)?(?:tell|ask|message|reply\s+to|answer|write\s+to)\s+",
+            text,
+        )
+        or re.match(r"^(?:please\s+)?send\s+(?:a\s+message\s+)?to\s+", text)
+    )
+    wants_discover = has_discovery_verb(text) or any(
+        phrase in text
+        for phrase in (
+            "more sponsors",
+            "local brands",
+            "backup",
+        )
+    )
+    wants_contact = has_contact_verb(text) or any(
+        phrase in text
+        for phrase in (
+            "start three",
+            "send a message",
+            "reach out",
+        )
+    )
+    if no_outreach:
+        wants_contact = False
+
+    collective = collective_contact_target(text, context, track)
+    if collective:
+        contact_id = None
+
     if wants_send:
+        body = _message_body(instruction, "")
+        if collective:
+            kind, count = collective
+            target_text = _contact_command_target(text) or ""
+            body_match = re.search(r"\bthat\s+(.+)$", text)
+            body = body_match.group(1).strip() if body_match else ""
+            if not body:
+                pronoun_tail = re.match(
+                    r"^(?:please\s+)?(?:tell|ask|message|email|reply\s+to|"
+                    r"answer|write\s+to|send\s+(?:a\s+message\s+)?to)\s+"
+                    r"(?:all\s+(?:of\s+)?)?(?:them|everyone|both)\s+(.+)$",
+                    str(instruction).strip(),
+                    re.IGNORECASE,
+                )
+                if pronoun_tail:
+                    body = pronoun_tail.group(1).strip()
+            if not body:
+                generic_tail = re.match(
+                    r"^(?:(?:all|every|both|these|those|the)\s+)*"
+                    r"(?:best|top|first|next|available|discovered|remaining)?\s*"
+                    r"(?:cafes?|sponsors?|brands?|vendors?|caterers?|"
+                    r"catering\s+vendors?|candidates?)\b\s*(.+)$",
+                    target_text,
+                )
+                if generic_tail:
+                    body = generic_tail.group(1).strip()
+            if body:
+                intents = []
+                if wants_discover:
+                    for discovery in discovery_kinds(text, track):
+                        if discovery == "cafe":
+                            intents.append(Intent("discover_cafes", {"limit": limit or 5}))
+                        else:
+                            intents.append(Intent("discover_vendors", {"limit": limit or 3}))
+                for target_kind in (("cafe", "vendor") if kind == "all" else (kind,)):
+                    intents.append(
+                        Intent(
+                            "send_message",
+                            {
+                                "contact_id": None,
+                                "kind": target_kind,
+                                "count": count,
+                                "body": body,
+                            },
+                        )
+                    )
+                return intents
+            intents = []
+            if wants_discover:
+                for discovery in discovery_kinds(text, track):
+                    if discovery == "cafe":
+                        intents.append(Intent("discover_cafes", {"limit": limit or 5}))
+                    else:
+                        intents.append(Intent("discover_vendors", {"limit": limit or 3}))
+            intents.extend(_contact_intents(context, kind, None, count))
+            return intents
+
         contact = context.contacts.get(contact_id) if contact_id else None
         params = {
             "contact_id": contact_id,
@@ -863,40 +1145,22 @@ def rules_interpret(instruction: str, context: EventContext) -> list[Intent]:
                     params["contact_id"] = None
                     if remainder.strip():
                         params["body"] = remainder.strip()
-                else:
+                elif first not in {
+                    "the",
+                    "all",
+                    "these",
+                    "those",
+                    "my",
+                    "every",
+                    "both",
+                    "top",
+                }:
                     target = re.split(r"\s+that\s+|:", rest, maxsplit=1)[0].strip()
                     if target and target not in {"the contact"}:
                         params["contact_id"] = target
                         params["body"] = ""
         return [Intent("send_message", params)]
 
-    wants_discover = any(
-        phrase in text
-        for phrase in (
-            "find",
-            "discover",
-            "source",
-            "shortlist",
-            "look for",
-            "search",
-            "more sponsors",
-            "backup",
-            "candidates",
-            "local brands",
-        )
-    )
-    wants_contact = any(
-        phrase in text
-        for phrase in (
-            "contact",
-            "reach out",
-            "start a conversation",
-            "start conversations",
-            "start three",
-            "send a message",
-            "email",
-        )
-    )
     if wants_contact and contact_id is None:
         named = re.search(
             r"(?:contact|reach out to|message|email)\s+([a-z][a-z&' -]{1,40})",
@@ -904,7 +1168,8 @@ def rules_interpret(instruction: str, context: EventContext) -> list[Intent]:
         )
         if named:
             candidate = named.group(1).strip()
-            if candidate.split()[0] not in {
+            first = candidate.split()[0]
+            if first not in {
                 "them",
                 "him",
                 "her",
@@ -916,7 +1181,12 @@ def rules_interpret(instruction: str, context: EventContext) -> list[Intent]:
                 "candidate",
                 "candidates",
                 "everyone",
-            }:
+                "these",
+                "those",
+                "any",
+                "some",
+            } and not collective:
+                # Keep the raw name so the tool can ask rather than guessing a contact.
                 contact_id = candidate
     wants_revision = any(
         phrase in text
@@ -991,29 +1261,61 @@ def rules_interpret(instruction: str, context: EventContext) -> list[Intent]:
         return [Intent("list_contacts")]
 
     if wants_contact:
+        intents: list[Intent] = []
         if wants_discover:
-            return [
-                Intent("discover_cafes", {"limit": limit or 5}),
-                Intent("contact_cafe", {"contact_id": contact_id, "count": 3}),
-            ]
-        return [Intent("contact_cafe", {"contact_id": contact_id, "count": 1})]
+            intents.extend(_discovery_intents(discovery_kinds(text, track), limit))
+        if collective:
+            kind, count = collective
+            intents.extend(_contact_intents(context, kind, None, count))
+        elif contact_id:
+            intents.extend(_contact_intents(context, track, contact_id, 1))
+        else:
+            target_kind = "all" if track == "all" else (
+                "vendor" if track == "catering" else "cafe"
+            )
+            intents.extend(_contact_intents(context, target_kind, None, 1))
+        return intents
 
-    objective_words = ("target", "sponsorship", "stall", "slot", "raise", "lower", "set", "change", "across", "through")
-    if (amount is not None or stalls is not None) and any(word in text for word in objective_words):
+    objective_words = (
+        "target",
+        "sponsorship",
+        "stall",
+        "slot",
+        "raise",
+        "lower",
+        "set",
+        "change",
+        "across",
+        "through",
+        "need",
+        "want",
+    )
+    changes_objective = (amount is not None or stalls is not None) and any(
+        word in text for word in objective_words
+    )
+    if changes_objective:
         params = {
             "amount_inr": amount,
             "stalls": stalls,
             "equal": any(word in text for word in ("equal", "evenly", "same amount")),
         }
         intents = [Intent("update_objective", params)]
-        if wants_discover:
-            intents.append(Intent("discover_cafes", {"limit": limit or 5}))
+        if wants_discover or has_catering_need(text):
+            intents.extend(_discovery_intents(discovery_kinds(text, track), limit))
+        if wants_contact:
+            if collective:
+                kind, count = collective
+                intents.extend(_contact_intents(context, kind, None, count))
+            elif contact_id:
+                intents.extend(_contact_intents(context, track, contact_id, 1))
         return intents
 
-    if track == "catering" and wants_discover:
-        return [Intent("discover_vendors", {"limit": limit or 3})]
+    if has_catering_need(text) and not wants_discover and not wants_contact:
+        # "We want dinner for 500" is a sourcing request even without the word "find".
+        return _discovery_intents(["vendor"], limit)
+
     if wants_discover:
-        return [Intent("discover_cafes", {"limit": limit or 5})]
+        return _discovery_intents(discovery_kinds(text, track), limit)
 
     if any(phrase in text for phrase in ("cancel", "stop the event", "abort")):
         return [Intent("cancel")]
@@ -1102,25 +1404,17 @@ class OperatorAgent:
             self.context.say("user", instruction)
             self._emit("task_started", instruction=instruction, status=self.context.status)
 
-            intents = self.interpret(instruction)
             tool_start = len(self.context.tool_calls)
             activity_start = len(self.context.activity)
-            messages = []
-            for intent in intents:
-                self._emit(
-                    "node_started",
-                    tool=intent.name,
-                    source=intent.source,
-                    args=_safe_payload(intent.params),
-                )
-                messages.append(self.execute(intent))
-                self._emit(
-                    "node_completed",
-                    tool=intent.name,
-                    ok=bool(self.context.tool_calls)
-                    and self.context.tool_calls[-1].get("ok", True),
-                )
-            message = "\n\n".join(part for part in messages if part)
+            from src.operator_graph import build_operator_graph
+
+            graph = getattr(self, "_operator_graph", None)
+            if graph is None:
+                graph = build_operator_graph(self)
+                self._operator_graph = graph
+            result = graph.invoke({"instruction": instruction})
+            intents = result.get("intents") or []
+            message = result.get("message", "")
             self.context.say("assistant", message, intents=intents)
             self._emit(
                 "task_completed",
@@ -1142,11 +1436,20 @@ class OperatorAgent:
             self._on_event = None
 
     def interpret(self, instruction: str) -> list[Intent]:
+        """Use the deterministic planner first, then ask the model for genuinely new cases.
+
+        The rules understand the app's compound instructions, collective references and
+        safety constraints. A model is only consulted when the rules cannot classify the
+        sentence at all, so a model can never turn "these cafes" into a fake contact id.
+        """
+        ruled = rules_interpret(instruction, self.context)
+        if ruled and not (len(ruled) == 1 and ruled[0].name == "clarify"):
+            return ruled
         if self.client is not None:
             intents = self._llm_interpret(instruction)
             if intents:
                 return intents
-        return rules_interpret(instruction, self.context)
+        return ruled
 
     def execute(self, intent: Intent) -> str:
         handler = getattr(self, f"_tool_{intent.name}", None)
@@ -1356,15 +1659,20 @@ class OperatorAgent:
                     meta=copy.deepcopy(persona),
                 )
                 self.context.contacts[vendor_id] = contact
-            candidates.append(
-                {
-                    "contact_id": vendor_id,
-                    "name": contact.name,
-                    "temperament": persona.get("temperament", ""),
-                    "price_per_head": persona.get("price_per_head"),
-                    "status": contact.status,
-                }
-            )
+            row = {
+                "contact_id": vendor_id,
+                "name": contact.name,
+                "kind": "vendor",
+                "temperament": persona.get("temperament", ""),
+                "price_per_head": persona.get("price_per_head"),
+                "status": contact.status,
+            }
+            candidates.append(row)
+            if all(
+                item["contact_id"] != contact.contact_id
+                for item in self.context.discoveries
+            ):
+                self.context.discoveries.append(copy.deepcopy(row))
         if not candidates:
             raise ClarificationNeeded("No catering vendors are available in the directory.")
         self.context.status = "sourcing"
@@ -1378,7 +1686,7 @@ class OperatorAgent:
     # ---- contacts ----------------------------------------------------------------
 
     def _tool_contact_cafe(self, contact_id: str | None = None, count: int = 1, **_) -> tuple[str, dict]:
-        count = _count(_as_int(count, "count"), "count", 1, 10)
+        count = _count(_as_int(count, "count"), "count", 1, 20)
         targets = []
         if contact_id:
             targets = [self._resolve_contact(contact_id)]
@@ -1441,6 +1749,82 @@ class OperatorAgent:
         )
         return message, {"contacted": contacted, "simulated": True}
 
+    def _tool_contact_vendor(
+        self, contact_id: str | None = None, count: int = 1, **_
+    ) -> tuple[str, dict]:
+        count = _count(_as_int(count, "count"), "count", 1, 20)
+        if contact_id:
+            targets = [self._resolve_contact(contact_id)]
+        else:
+            discovered = [
+                contact
+                for contact in self.context.contacts.values()
+                if contact.kind == "vendor" and contact.status == "discovered"
+            ]
+            if not discovered:
+                if any(contact.kind == "vendor" for contact in self.context.contacts.values()):
+                    raise ClarificationNeeded(
+                        "I have already contacted every discovered catering vendor. "
+                        "Ask me to find more, or name one."
+                    )
+                raise ClarificationNeeded(
+                    "No catering vendors have been discovered yet. Ask me to find caterers first."
+                )
+            discovered.sort(key=lambda item: item.contact_id)
+            targets = discovered[:count]
+
+        contacted = []
+        event = self.context.event
+        event_name = event.get("name", "the event")
+        people = event.get("people", "the expected")
+        date = event.get("date", "the event date")
+        for contact in targets:
+            if contact.kind != "vendor":
+                raise ClarificationNeeded(f"{contact.name} is a cafe sponsor, not a caterer.")
+            vendor = contact.meta or {"name": contact.name}
+            price = vendor.get("price_per_head")
+            price_line = (
+                f"The directory lists about {_inr(price)} per head; please confirm."
+                if price
+                else "Please share your current per-head price."
+            )
+            if contact.status == "discovered":
+                subject = f"Catering enquiry for {event_name}"
+                body = (
+                    f"Hello {contact.name},\n\n"
+                    f"We are organising {event_name} for about {people} guests on {date}. "
+                    "We would like a dinner quote, including a vegetarian option, service "
+                    f"and any minimum headcount. {price_line}\n\n"
+                    "Could you share availability and the advance you would need? "
+                    "This is a simulated enquiry for a planning demo.\n\nThank you"
+                )
+            else:
+                subject = f"Following up with {contact.name}"
+                body = (
+                    f"Hello {contact.name},\n\nFollowing up on catering for {event_name}. "
+                    "Could you confirm availability and your current per-head price?\n\n"
+                    "Thank you"
+                )
+            contact.add_message("agent", body, day=self.context.day, subject=subject)
+            self._emit(
+                "message_sent",
+                contact_id=contact.contact_id,
+                name=contact.name,
+                subject=subject,
+                body=body,
+            )
+            if contact.status == "discovered":
+                contact.status = "contacted"
+            contact.next_action = "awaiting quote"
+            contacted.append({"contact_id": contact.contact_id, "name": contact.name})
+        self.context.status = "sourcing"
+        names = ", ".join(item["name"] for item in contacted)
+        message = (
+            f"Prepared simulated catering enquiries to {names}. The threads are stored "
+            "locally; no message left this machine and no vendor was booked."
+        )
+        return message, {"contacted": contacted, "simulated": True}
+
     def _tool_get_conversation(self, contact_id: str | None = None, **_) -> tuple[str, dict]:
         contact = self._resolve_contact(contact_id)
         if not contact.messages:
@@ -1464,10 +1848,61 @@ class OperatorAgent:
         self,
         contact_id: str | None = None,
         body: str | None = None,
+        kind: str | None = None,
+        count: int = 1,
         **_,
     ) -> tuple[str, dict]:
-        contact = self._resolve_contact(contact_id)
         text = str(body or "").strip()
+        if contact_id is None and kind:
+            count = _count(_as_int(count, "count"), "count", 1, 20)
+            kind = str(kind)
+            if kind not in {"cafe", "vendor", "all"}:
+                raise ClarificationNeeded("Which kind of contact should I message?")
+            targets = [
+                contact
+                for contact in self.context.contacts.values()
+                if contact.kind == kind or kind == "all"
+            ]
+            targets = [
+                contact
+                for contact in targets
+                if contact.status not in {"confirmed", "declined", "withdrawn"}
+            ]
+            targets.sort(key=lambda item: (item.kind, item.contact_id))
+            targets = targets[:count]
+            if not targets:
+                raise ClarificationNeeded(
+                    "There is no one to message yet. Ask me to find contacts first."
+                )
+            if not text:
+                raise ClarificationNeeded("What should I tell them?")
+            contacted = []
+            for contact in targets:
+                contact.add_message(
+                    "agent",
+                    text,
+                    day=self.context.day,
+                    subject=f"Message to {contact.name}",
+                )
+                self._emit(
+                    "message_sent",
+                    contact_id=contact.contact_id,
+                    name=contact.name,
+                    subject=f"Message to {contact.name}",
+                    body=text,
+                )
+                if contact.status == "discovered":
+                    contact.status = "contacted"
+                contact.next_action = "awaiting reply"
+                contacted.append({"contact_id": contact.contact_id, "name": contact.name})
+            self.context.status = "sourcing"
+            names = ", ".join(item["name"] for item in contacted)
+            return (
+                f"Stored simulated messages to {names}. No real message left this machine.",
+                {"contacted": contacted, "body": text, "simulated": True},
+            )
+
+        contact = self._resolve_contact(contact_id)
         if not text:
             raise ClarificationNeeded(f"What should I tell {contact.name}?")
         contact.add_message(
@@ -2369,8 +2804,8 @@ class OperatorAgent:
     def _tool_help(self, **_):
         message = (
             "I can: set or update the sponsorship objective; discover cafes or "
-            "catering vendors; prepare simulated outreach, send a follow-up and show a "
-            "conversation; check for simulated replies; propose a sponsor allocation or "
+            "catering vendors; prepare simulated outreach to cafes and caterers, send a "
+            "follow-up and show a conversation; check for simulated replies; propose a sponsor allocation or "
             "a meeting; request a plan revision; show status; retry the last failed step; "
             "and approve or reject a pending proposal. Nothing is sent, booked or confirmed "
             "without approval."
@@ -2523,7 +2958,7 @@ def _fit_reason(cafe: dict) -> str:
 
 def _coerce_params(item: dict, instruction: str) -> dict:
     params = {}
-    for key in ("contact_id", "offer_id", "slot_id", "reason", "track", "body"):
+    for key in ("contact_id", "offer_id", "slot_id", "reason", "track", "body", "kind"):
         value = item.get(key)
         if isinstance(value, str) and value.strip():
             params[key] = value.strip()
@@ -2564,13 +2999,15 @@ more allowed actions. Return JSON only, in exactly this shape:
 {"intents": [{"name": "<intent>", "amount_inr": 0, "stalls": 0, "contact_id": "",
               "offer_id": "", "slot_id": "", "reason": "", "track": "all",
               "limit": 0, "count": 0, "equal": false, "max_advance_pct": 0,
-              "objective_changes": {}}]}
+              "kind": "cafe", "objective_changes": {}}]}
 
 Allowed intents:
 - set_objective / update_objective: change the total sponsorship target or stall count.
 - discover_cafes / discover_vendors: find candidates. Discovery never contacts anyone.
 - contact_cafe: prepare simulated outreach to a contact or the top discovered cafes.
-- send_message: store a simulated follow-up message to one contact.
+- contact_vendor: prepare simulated outreach to a caterer or the discovered caterers.
+- send_message: store a simulated follow-up message to one contact, or to a kind of
+  contact when contact_id is empty and kind is set.
 - check_replies: let simulated counterparties answer, or advance the day.
 - get_conversation: read a stored thread.
 - schedule_meeting: propose a simulated meeting. It always needs approval.
@@ -2609,6 +3046,7 @@ INTENT_SCHEMA = {
                     "count": {"type": "integer"},
                     "days": {"type": "integer"},
                     "body": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["cafe", "vendor", "all"]},
                     "equal": {"type": "boolean"},
                     "max_advance_pct": {"type": "integer"},
                     "objective_changes": {"type": "object"},
