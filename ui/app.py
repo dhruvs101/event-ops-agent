@@ -1958,11 +1958,11 @@ def show():
         st.markdown("## Settings")
         experience = st.radio(
             "Experience",
-            ["Guided demo", "Agent workspace"],
+            ["Agent workspace", "Guided demo"],
             index=0,
             help=(
-                "Guided demo is the day-by-day walkthrough. Agent workspace is the V2 "
-                "operator chat with contacts, activity, plans, finance and meetings."
+                "Agent workspace is the V2 operator chat with contacts, activity, plans, "
+                "finance and meetings. Guided demo is the day-by-day walkthrough."
             ),
         )
         live_mode = st.toggle(

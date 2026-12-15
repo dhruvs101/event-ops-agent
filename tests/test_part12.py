@@ -168,6 +168,8 @@ def test_the_streamlit_page_advances_and_approves_without_an_exception():
     at = AppTest.from_file(str(ROOT / "ui" / "app.py"), default_timeout=120).run()
     assert not at.exception
 
+    at = at.sidebar.radio[0].set_value("Guided demo").run()
+    assert not at.exception
     at = [button for button in at.button if button.label.startswith("Start the simulation")][0]
     at = at.click().run()
     assert not at.exception

@@ -49,7 +49,8 @@ profiles and limits, multi-turn memory, delayed and incomplete replies, countero
 withdrawals and meeting requests, with deterministic fixtures as the offline default.
 Part 17 adds the V2 agent workspace: a persistent operator chat beside contacts, live
 activity, plan review, finance and meetings, with streamed tool and state events. The
-guided demo remains the default page. Part 18 adds the reliability layer: checkpoint and
+agent workspace is now the default page, with the guided demo one switch away. Part 18 adds
+the reliability layer: checkpoint and
 idempotency tests, a redacted execution log with a safe retry, and a seeded Campus Fest
 replay that always produces the same money and events.
 
@@ -176,8 +177,10 @@ and extractor are keyword rules, so the numbers reproduce exactly.
 
 ## UI and tracing
 
-`ui/app.py` is the public Streamlit page. It asks for the event and budget, then runs a
-guided **day-by-day simulation**:
+`ui/app.py` is the public Streamlit page. The default **Agent workspace** opens on a
+chat-style brief: describe the event, then keep talking while contacts, activity, plans,
+finance and meetings update around the conversation. The **Guided demo** in the sidebar
+runs a day-by-day simulation instead:
 
 - Discovery scores the local cafe directory and explains every component of the score.
 - The agent writes a personalised first message to three caterers and the top two cafes.
@@ -201,13 +204,14 @@ and `LANGCHAIN_PROJECT` in `.env` (see `.env.example`) before a live run.
 
 ## Agent workspace and streamed events
 
-The sidebar switches between **Guided demo** and **Agent workspace**. The workspace keeps one
-persistent `OperatorAgent` in the session, so follow-up instructions build on the same event
-state instead of restarting the run.
+**Agent workspace** is the default and the sidebar can switch to **Guided demo**. The
+workspace keeps one persistent `OperatorAgent` in the session, so follow-up instructions
+build on the same event state instead of restarting the run.
 
-- **Agent** is the primary surface: a chat with the operator, quick actions and a short
-  **Run the Campus Fest walkthrough** button. The right rail shows the objective and the
-  latest activity.
+- **Agent** is the primary surface: contacts on the left, the operator chat in the centre,
+  and the objective, live activity and stall board on the right. A pending approval appears
+  inline in the conversation, alongside quick actions and a short **Run the Campus Fest
+  walkthrough** button.
 - **Contacts** keeps one thread per cafe or vendor, with inbound and outbound simulated
   messages, offer state, next action and a private simulator note.
 - **Activity** is the observable execution feed: tools requested and completed, messages,

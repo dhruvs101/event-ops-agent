@@ -1,12 +1,12 @@
 """The V2 agent workspace for the Streamlit page.
 
-The workspace is the interactive counterpart to the guided demo. It keeps one
-persistent `OperatorAgent` in the session, shows the conversation as the primary
-surface, and puts contacts, live activity, plans, finance and meetings beside it.
+The workspace is the default experience. It keeps one persistent `OperatorAgent`
+in the session, puts the conversation in the centre, shows contacts on the left and
+live activity on the right, and keeps the fuller plan, finance and meeting views
+one tab away. The guided demo remains available from the sidebar.
 
 Everything here is simulated. There is no email, calendar, payment or real
-counterparty behind any control. The guided demo remains the default page; this
-module is opt-in from the sidebar.
+counterparty behind any control.
 """
 from __future__ import annotations
 
@@ -293,8 +293,46 @@ def render_intake(live_mode: bool) -> None:
         unsafe_allow_html=True,
     )
 
+    start, replay = st.columns([1.45, 1], gap="large")
+    with start:
+        st.markdown("#### Tell the agent what you want")
+        st.caption(
+            "Describe the outcome in your own words. The agent will set the objective, "
+            "find candidates and keep every follow-up in one conversation."
+        )
+        brief = st.text_area(
+            "Brief",
+            key="ws-brief",
+            height=120,
+            label_visibility="collapsed",
+            placeholder=(
+                "e.g. I am running a two-day campus fest for 500 students. I need "
+                "Rs 50,000 total sponsorship through three stalls. Find cafes and local "
+                "brands, and do not confirm anyone without my approval."
+            ),
+        )
+        if st.button("Start from this brief", type="primary", key="ws-start-brief"):
+            start_default_workspace(live_mode)
+            if brief.strip():
+                st.session_state.ws_prompt = brief.strip()
+            st.rerun()
+        st.caption(
+            "Defaults: Campus Fest, 500 guests, Rs 2,00,000 total budget, "
+            "Rs 50,000 sponsorship across 3 stalls, Rs 10,000 minimum offer."
+        )
+    with replay:
+        st.markdown("#### Seeded replay")
+        st.caption(
+            "The fixed Campus Fest scenario runs offline: three cautious cafes, 27 "
+            "instructions, Rs 50,000 confirmed across three stalls. It always produces "
+            "the same conversation, events and money."
+        )
+        if st.button("Open the Campus Fest replay", key="ws-open-replay"):
+            start_seeded_replay()
+            st.rerun()
+
+    st.markdown("#### Or set a precise event brief")
     with st.form("ws-intake"):
-        st.markdown("#### Event brief")
         left, right = st.columns(2)
         with left:
             name = st.text_input("Event name", value="Campus Fest")
@@ -348,18 +386,6 @@ def render_intake(live_mode: bool) -> None:
         start_workspace(event, live_mode)
         st.rerun()
 
-    st.divider()
-    st.markdown("#### Seeded replay")
-    st.caption(
-        "The replay runs the fixed Campus Fest scenario offline: three cautious cafes, "
-        "27 instructions, Rs 50,000 confirmed across three stalls. It always produces "
-        "the same conversation, events and money, so a walkthrough and a test see the "
-        "same result."
-    )
-    if st.button("Open the Campus Fest replay", key="ws-open-replay"):
-        start_seeded_replay()
-        st.rerun()
-
 
 def start_workspace(event: dict, live_mode: bool) -> OperatorAgent:
     """Create the persistent operator for one event and seed a welcome message."""
@@ -387,6 +413,31 @@ def start_workspace(event: dict, live_mode: bool) -> OperatorAgent:
     st.session_state.ws_live = bool(live_mode and client is not None)
     st.session_state.ws_events = []
     return agent
+
+
+def start_default_workspace(live_mode: bool = False) -> OperatorAgent:
+    """Open the workspace immediately with the Campus Fest defaults.
+
+    The chat-first intake uses this so a visitor can start with a sentence instead of
+    filling in a form. The precise form remains available below it.
+    """
+    spec = load_event(str(SPEC_PATH))
+    event, errors = make_workspace_event(
+        spec,
+        name="Campus Fest",
+        event_date=dt.date.fromisoformat(spec["date"]),
+        people=500,
+        budget=200000,
+        target=50000,
+        floor=10000,
+        stalls=3,
+        area="north",
+        package="stall placement, event promotion and logo visibility",
+        share_pct=55,
+    )
+    if errors:
+        raise ValueError("; ".join(errors))
+    return start_workspace(event, live_mode)
 
 
 def start_seeded_replay(scenario=None):
@@ -552,22 +603,41 @@ def run_walkthrough(agent: OperatorAgent) -> None:
 
 
 def render_agent_tab(agent: OperatorAgent) -> None:
+    """The doc's chat-first surface: contacts left, conversation centre, activity right."""
     context = agent.context
-    left, right = st.columns([2.1, 1])
-    with left:
-        st.markdown("#### Conversation")
-        if not context.conversation:
-            st.info("Tell the agent what to do next.")
-        for message in context.conversation:
-            role = "user" if message.get("role") == "user" else "assistant"
-            with st.chat_message(role):
-                st.markdown(message.get("text", ""))
-                intents = message.get("intents") or []
-                if intents:
-                    names = ", ".join(intent.get("name", "?") for intent in intents)
-                    st.caption(f"tools: {names}")
+    contacts_column, chat_column, context_column = st.columns(
+        [1.1, 2.55, 1.45], gap="large"
+    )
 
-        if st.button("Run the Campus Fest walkthrough", key="ws-walkthrough", type="primary"):
+    with contacts_column:
+        render_contacts_rail(agent)
+
+    with chat_column:
+        st.markdown("#### Conversation")
+        st.caption(
+            "One persistent operator. Every instruction builds on the same event, contacts "
+            "and money."
+        )
+        with st.container(height=430, border=False):
+            if not context.conversation:
+                st.info("Tell the agent what to do next.")
+            for message in context.conversation:
+                role = "user" if message.get("role") == "user" else "assistant"
+                with st.chat_message(role):
+                    st.markdown(message.get("text", ""))
+                    intents = message.get("intents") or []
+                    if intents:
+                        names = ", ".join(intent.get("name", "?") for intent in intents)
+                        st.caption(f"tools: {names}")
+
+        if context.pending is not None:
+            render_inline_approval(agent)
+
+        if st.button(
+            "Run the Campus Fest walkthrough",
+            key="ws-walkthrough",
+            type="primary",
+        ):
             run_walkthrough(agent)
             st.rerun()
 
@@ -590,10 +660,94 @@ def render_agent_tab(agent: OperatorAgent) -> None:
         if prompt:
             st.session_state.ws_prompt = prompt
             st.rerun()
-    with right:
+
+    with context_column:
         render_status_card(context)
         st.markdown("#### Live activity")
-        render_activity_rows(context.activity[-6:], compact=True)
+        st.caption("Tools and state changes, newest last.")
+        render_activity_rows(context.activity[-8:], compact=True)
+        render_slot_board(context)
+
+
+def render_contacts_rail(agent: OperatorAgent) -> None:
+    """A compact contact list beside the chat, as in the specification mock-up."""
+    context = agent.context
+    st.markdown("#### Contacts")
+    if not context.contacts:
+        st.caption("No contacts yet. Ask the agent to find cafes.")
+        return
+    contacts = sorted(
+        context.contacts.values(),
+        key=lambda item: (-item.fit_score, item.name.lower()),
+    )
+    for contact in contacts:
+        icon = CONTACT_ICONS.get(contact.status, "·")
+        money = (
+            f" · {rupees(contact.offer_inr)}" if contact.offer_inr is not None else ""
+        )
+        slot = f" · {contact.slot_id}" if contact.slot_id else ""
+        st.markdown(
+            f"<div class='card' style='padding:10px 12px;margin-bottom:8px;'>"
+            f"<div style='font-weight:750;'>{escape(icon)} {escape(contact.name)}</div>"
+            f"<div class='muted'>{escape(contact.kind)} · {escape(contact.status)}"
+            f"{escape(money)}{escape(slot)}</div></div>",
+            unsafe_allow_html=True,
+        )
+
+
+def render_inline_approval(agent: OperatorAgent) -> None:
+    """Approve or revise without leaving the conversation."""
+    pending = agent.context.pending
+    if pending is None:
+        return
+    st.markdown(
+        f'<div class="decision-card"><div class="decision-kicker">APPROVAL NEEDED</div>'
+        f'<div class="decision-title">{escape(pending.kind.replace("_", " ").title())}</div>'
+        f'<div class="decision-text">{escape(pending.summary)}</div></div>',
+        unsafe_allow_html=True,
+    )
+    with st.expander("What approval changes"):
+        st.json(pending.payload)
+    left, right = st.columns(2)
+    with left:
+        if st.button(
+            "Approve",
+            key="ws-inline-approve",
+            type="primary",
+            use_container_width=True,
+        ):
+            st.session_state.ws_prompt = "Approve."
+            st.rerun()
+    with right:
+        with st.form("ws-inline-reject"):
+            reason = st.text_input(
+                "Reason for changes",
+                value="the price is too high",
+                label_visibility="collapsed",
+            )
+            if st.form_submit_button("Request changes", use_container_width=True):
+                st.session_state.ws_prompt = f"Reject because {reason.strip()}"
+                st.rerun()
+
+
+def render_slot_board(context: EventContext) -> None:
+    """A compact stall board so fill and revenue status stay visible beside the chat."""
+    plan = context.plan
+    st.markdown("#### Stall board")
+    for index, slot in enumerate(plan.slots):
+        sponsor = plan.sponsors.get(slot.sponsor_id) if slot.sponsor_id else None
+        offer = next(
+            (item for item in plan.offers if item.offer_id == slot.offer_id), None
+        )
+        st.markdown(
+            f"<div class='card' style='padding:9px 11px;margin-bottom:6px;'>"
+            f"<div class='rank-head'><span class='rank-no'>{index + 1}</span>"
+            f"<span class='rank-name'>{escape(slot.slot_id)}</span>"
+            f"<span class='score'>{escape(slot.status)}</span></div>"
+            f"<div class='muted'>{escape(sponsor.name) if sponsor else 'unassigned'}"
+            f" · {rupees(offer.amount_inr) if offer else '—'}</div></div>",
+            unsafe_allow_html=True,
+        )
 
 
 def render_status_card(context: EventContext) -> None:
