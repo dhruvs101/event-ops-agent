@@ -342,3 +342,30 @@ def test_the_workspace_page_starts_and_accepts_a_chat_turn():
     assert not at.exception
     assert any(tab.label.startswith("Contacts (3)") for tab in at.tabs)
     assert any(metric.label == "Target" for metric in at.metric)
+
+
+def test_the_chat_first_brief_starts_the_workspace():
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_file(
+        str(workspace.ROOT / "ui" / "app.py"), default_timeout=180
+    ).run()
+    assert not at.exception
+    assert at.sidebar.radio[0].value == "Agent workspace"
+    assert at.text_area[0].label == "Brief"
+
+    at.text_area[0].set_value(
+        "I need Rs 50,000 total sponsorship through three stalls. Find cafes."
+    )
+    at = [button for button in at.button if button.label == "Start from this brief"][0]
+    at = at.click().run()
+    assert not at.exception
+
+    metrics = {metric.label: metric.value for metric in at.metric}
+    assert metrics["Target"] == "Rs 50,000"
+    assert metrics["Guests"] == "500"
+    assert any(
+        tab.label.startswith("Contacts (") and tab.label != "Contacts (0)"
+        for tab in at.tabs
+    )
