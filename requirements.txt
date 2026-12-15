@@ -5,4 +5,7 @@ pytest==9.2.0
 python-dotenv==1.2.4
 langgraph==1.2.24
 langgraph-checkpoint-sqlite==3.1.3
+# Imported by langgraph.store.sqlite but not declared by that package; pin it so a clean
+# Streamlit Cloud environment cannot miss it (seen on Python 3.14).
+orjson==3.13.0
 streamlit==1.68.0
